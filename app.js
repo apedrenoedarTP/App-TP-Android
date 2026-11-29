@@ -2135,7 +2135,7 @@ function _renderEquiposNav(listaDiv) {
       div.innerHTML = `
         <div class="equipo-record-header" onclick="this.nextElementSibling.classList.toggle('eq-detail-open')">
           <strong>${_h(equipo.equipo) || ''}</strong>
-          <span class="eq-model-tag">${_h(equipo.modelo) || ''}</span>
+          <span class="eq-model-tag">${_h(equipo.modelo) || ''}</span><span class="eq-doc-n" data-eq="${_h(equipo.equipo || '')}"></span>
           <span class="eq-chevron">›</span>
         </div>
         <div class="eq-detail">
@@ -2171,7 +2171,7 @@ function _renderEquiposNav(listaDiv) {
           </div>
         </div>
       `;
-      listaDiv.appendChild(div);
+      listaDiv.appendChild(div); _docsContador(div);
     });
   }
 }
@@ -2230,7 +2230,7 @@ function _auditoriaEquipo(nombreEquipo) {
   const color    = semaforo === '🔴' ? 'var(--red)' : semaforo === '🟡' ? '#f0a500' : 'var(--green)';
 
   return `
-    <div class="eq-auditoria" style="margin:10px 0;padding:10px;border-radius:6px;border:1px solid ${color};background:color-mix(in srgb,${color} 8%,transparent)">
+    ${_docsSeccionHtml(nombreEquipo)}<div class="eq-auditoria" style="margin:10px 0;padding:10px;border-radius:6px;border:1px solid ${color};background:color-mix(in srgb,${color} 8%,transparent)">
       <p style="font-weight:700;color:${color};margin:0 0 8px">${semaforo} AUDITORÍA DEL EQUIPO</p>
       <p class="txt-secondary-sm">📋 Mantenimientos programados: <strong>${total}</strong></p>
       ${lineaGrupo}
@@ -2241,6 +2241,270 @@ function _auditoriaEquipo(nombreEquipo) {
       ${_histFichaHtml(historial, ultimas)}
     </div>`;
 }
+
+/* =============================================================================
+   DOCUMENTACIÓN DE EQUIPOS
+   El manifiesto de Drive (Google Sheets → CSV) se importa a Firebase en
+   instalaciones/{inst}/documentos/{equipo}/{zona}. Cada ficha lee solo su nodo
+   (≈1 KB) cuando se abre la sección, y no se descarga nada al arrancar la app.
+   ============================================================================= */
+const _DOC_CACHE = {};
+const _docKey = s => _histNorm(s).replace(/[^a-z0-9]+/g, '');   // «BAB 105 B - Bomba» == «BAB105B_Bomba»: se ignoran espacios, guiones y guiones bajos
+const _docKeyZona = s => _docKey(String(s || '').replace(/^\s*\d+\s*[-_. ]+\s*/, ''));   // «03_Decantación» == «Decantación»
+
+// Tipo de documento → icono y orden de aparición (manuales primero)
+function _docCategoria(tipo, fmt) {
+  const t = _histNorm(tipo);
+  if (/instruccion de trabajo|procedimiento|protocolo|checklist|rutina|lubric|engrase|mantenimiento/.test(t)) return { i: '🛠', o: 5 };
+  if (/esquema|electric|unifilar|cableado|bornas/.test(t)) return { i: '⚡', o: 1 };
+  if (/manual|instruccion|usuario/.test(t)) return { i: '📘', o: 0 };
+  if (/plano|layout|p&id|pid|dwg/.test(t)) return { i: '📐', o: 2 };
+  if (/ficha|datasheet|hoja de datos|caracteristicas/.test(t)) return { i: '📋', o: 3 };
+  if (/certific|conformidad|declaracion|homolog/.test(t)) return { i: '🏅', o: 4 };
+  if (/foto|imagen|placa/.test(t) || /^(jpe?g|png|gif|webp|heic)$/i.test(fmt || '')) return { i: '🖼', o: 6 };
+  return { i: '📄', o: 7 };
+}
+function _docFmtClase(f) {
+  f = String(f || '').toUpperCase();
+  if (f === 'PDF') return 'pdf';
+  if (/^(XLSX?|XLSM|CSV|ODS)$/.test(f)) return 'xls';
+  if (/^(DOCX?|ODT|RTF|TXT)$/.test(f)) return 'doc';
+  if (/^(JPE?G|PNG|GIF|WEBP|HEIC|BMP|TIFF?)$/.test(f)) return 'img';
+  if (/^(PPTX?|ODP)$/.test(f)) return 'ppt';
+  if (/^(DWG|DXF|DWF)$/.test(f)) return 'cad';
+  return 'otro';
+}
+function _docFecha(iso) {                                   // 2026-11-21 → 21/11/2026
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || ''));
+  return m ? m[3] + '/' + m[2] + '/' + m[1] : '';
+}
+function _docFechaISO(s) {                                  // acepta 2026-11-21 …, 21/11/2026 10:15:00 y 11/21/2026
+  s = String(s || '').trim();
+  let m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(s);
+  if (m) return m[1] + '-' + m[2].padStart(2, '0') + '-' + m[3].padStart(2, '0');
+  m = /^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})/.exec(s);
+  if (!m) return '';
+  let d = +m[1], mes = +m[2];
+  if (mes > 12 && d <= 12) { const t = d; d = mes; mes = t; }      // hoja en formato mes/día
+  if (mes < 1 || mes > 12 || d < 1 || d > 31) return '';
+  return m[3] + '-' + String(mes).padStart(2, '0') + '-' + String(d).padStart(2, '0');
+}
+
+// ---- Lectura en la ficha ---------------------------------------------------
+async function _docsDe(nombre, zonaApp, forzar) {
+  const base = `instalaciones/${INST()}/documentos`;
+  try {
+    if (!_DOC_CACHE._meta || forzar) _DOC_CACHE._meta = (await realDb.ref(base + '/_meta').once('value')).val() || {};
+    const meta = _DOC_CACHE._meta;
+    if (!meta.act) return { estado: 'sin-importar', docs: [], meta };
+    for (const k of _nombresDeEquipo(nombre).map(n => _docKey(n)).filter(Boolean)) {   // nombre actual y anteriores
+      if (_DOC_CACHE[k] === undefined || forzar) _DOC_CACHE[k] = (await realDb.ref(base + '/' + k).once('value')).val() || null;
+      const nodo = _DOC_CACHE[k]; if (!nodo) continue;
+      const zonas = Object.keys(nodo), kz = _docKeyZona(zonaApp);
+      if (zonas.length > 1 && !nodo[kz]) return { estado: 'ambiguo', docs: [], meta, zonas: zonas.map(z => nodo[z].z || z) };
+      const z = nodo[zonas.length === 1 ? zonas[0] : kz];
+      return { estado: 'ok', docs: Array.isArray(z.d) ? z.d : Object.values(z.d || {}), carpeta: z.c || '', meta };
+    }
+    return { estado: 'no-encontrado', docs: [], meta };
+  } catch (e) { console.warn('documentación:', e); return { estado: 'error', docs: [], meta: {} }; }
+}
+function _docsHtml(r) {
+  const act = r.meta && r.meta.act ? _docFecha(String(r.meta.act).slice(0, 10)) : '';
+  const pie = act ? '<p class="doc-pie">Biblioteca actualizada el ' + act + '</p>' : '';
+  const carp = r.carpeta && /^https:\/\//i.test(r.carpeta) ? r.carpeta : '';
+  const botonCarpeta = soloAdmin => carp && (!soloAdmin || localStorage.getItem('usuarioRol') === 'admin')
+    ? '<a class="doc-carpeta" href="' + _h(carp) + '" target="_blank" rel="noopener noreferrer">📂 ' + (soloAdmin ? 'Abrir carpeta (añadir documentos)' : 'Abrir carpeta del equipo') + ' ↗</a>' : '';
+  if (r.estado === 'error') return '<p class="doc-vacio">No se pudo cargar la documentación.</p><button type="button" class="doc-reintentar" onclick="_docsReintentar(this)">↻ Reintentar</button>';
+  if (r.estado === 'sin-importar') return '<p class="doc-vacio">La biblioteca documental todavía no se ha importado en esta instalación.</p>';
+  if (r.estado === 'no-encontrado') return '<p class="doc-vacio">Este equipo no figura en la biblioteca documental.</p><p class="doc-nota">Comprueba que su carpeta de Drive tenga el mismo nombre o código que el equipo en la app.</p>' + pie;
+  if (r.estado === 'ambiguo') return '<p class="doc-vacio">Hay varias carpetas con este nombre en zonas distintas (' + _h(r.zonas.join(', ')) + ').</p><p class="doc-nota">Cambia el nombre o el código de una de ellas para poder distinguirlas.</p>' + pie;
+  const docs = (r.docs || []).filter(d => d && d.t != null);
+  if (!docs.length) return '<p class="doc-vacio">Sin documentación cargada todavía.</p>' + botonCarpeta(true) + pie;
+  docs.sort((a, b) => _docCategoria(a.t, a.f).o - _docCategoria(b.t, b.f).o || String(a.t).localeCompare(String(b.t), 'es') || String(b.m || '').localeCompare(String(a.m || '')));
+  return docs.map(d => {
+    const c = _docCategoria(d.t, d.f), fmt = String(d.f || '').toUpperCase(), fecha = _docFecha(d.m), ok = /^https:\/\//i.test(String(d.u || ''));
+    const dentro = '<span class="doc-ico" aria-hidden="true">' + c.i + '</span><span class="doc-info"><strong>' + _h(d.t) + '</strong><small>'
+      + (fmt ? '<span class="doc-fmt doc-fmt-' + _docFmtClase(fmt) + '">' + _h(fmt) + '</span>' : '') + (fecha ? '<span>Actualizado ' + fecha + '</span>' : '')
+      + '</small></span><span class="doc-abrir">' + (ok ? 'Abrir ↗' : 'Sin enlace') + '</span>';
+    return ok ? '<a class="doc-item" href="' + _h(d.u) + '" target="_blank" rel="noopener noreferrer" aria-label="Abrir ' + _h(d.t) + (fmt ? ' (' + _h(fmt) + ')' : '') + '">' + dentro + '</a>'
+              : '<div class="doc-item doc-sin-enlace">' + dentro + '</div>';
+  }).join('') + botonCarpeta(false) + pie;
+}
+function _docsSeccionHtml(nombre) {
+  const eq = ((window.equiposDb && window.equiposDb.equiposGuardados) || []).find(e => e && _histNorm(e.equipo) === _histNorm(nombre));
+  return '<div class="doc-sec" data-eq="' + _h(nombre) + '" data-zona="' + _h(eq ? eq.zona : '') + '">'
+    + '<button type="button" class="doc-toggle" aria-expanded="false" onclick="_docsToggle(this)">📁 Documentación <span class="doc-n"></span><span class="doc-flecha" aria-hidden="true">▾</span></button>'
+    + '<div class="doc-cuerpo" hidden></div></div>';
+}
+async function _docsCargar(sec, forzar) {
+  const cuerpo = sec.querySelector('.doc-cuerpo');
+  cuerpo.innerHTML = '<p class="doc-vacio">Cargando…</p>';
+  const r = await _docsDe(sec.dataset.eq, sec.dataset.zona, forzar);
+  try { cuerpo.innerHTML = _docsHtml(r); cuerpo.dataset.cargado = r.estado === 'error' ? '' : '1'; }
+  catch (e) { console.warn('documentación (pintado):', e); cuerpo.innerHTML = _docsHtml({ estado: 'error', docs: [], meta: {} }); cuerpo.dataset.cargado = ''; return; }
+  const n = sec.querySelector('.doc-n'); if (n) n.textContent = r.estado === 'ok' && r.docs.length ? '(' + r.docs.length + ')' : '';
+}
+window._docsToggle = function (btn) {
+  const sec = btn.closest('.doc-sec'), cuerpo = sec.querySelector('.doc-cuerpo'), abrir = cuerpo.hidden;
+  cuerpo.hidden = !abrir; btn.setAttribute('aria-expanded', abrir ? 'true' : 'false'); sec.classList.toggle('abierta', abrir);
+  if (abrir && !cuerpo.dataset.cargado) _docsCargar(sec);
+};
+window._docsReintentar = function (btn) { _docsCargar(btn.closest('.doc-sec'), true); };
+
+// ---- Importación del manifiesto (solo administrador) --------------------------
+function _docsCsv(txt, sep) {
+  const out = []; let fila = [], campo = '', q = false;
+  for (let i = 0; i < txt.length; i++) {
+    const c = txt[i];
+    if (q) { if (c === '"') { if (txt[i + 1] === '"') { campo += '"'; i++; } else q = false; } else campo += c; }
+    else if (c === '"') q = true;
+    else if (c === sep) { fila.push(campo); campo = ''; }
+    else if (c === '\n') { fila.push(campo); out.push(fila); fila = []; campo = ''; }
+    else if (c !== '\r') campo += c;
+  }
+  if (campo !== '' || fila.length) { fila.push(campo); out.push(fila); }
+  return out;
+}
+function _docsLeer(txt) {
+  txt = String(txt || '').replace(/^\uFEFF/, '');
+  const prim = txt.split('\n', 1)[0] || '';
+  const sep = ['\t', ';', ','].map(s => [s, prim.split(s).length - 1]).sort((a, b) => b[1] - a[1])[0][0];
+  const tabla = _docsCsv(txt, sep).filter(f => f.some(c => String(c).trim() !== ''));
+  if (tabla.length < 2) return { error: 'No encuentro filas de datos. Comprueba que has pegado el manifiesto completo, con su fila de cabecera.' };
+  const col = {}; tabla[0].forEach((h, i) => { col[_histNorm(h).replace(/[^a-z]/g, '')] = i; });
+  const falta = ['instalacion', 'zona', 'equipo', 'archivo', 'tipo', 'formato', 'enlace', 'fecha'].filter(k => col[k] === undefined);
+  if (falta.length) return { error: 'Faltan columnas en la cabecera: ' + falta.join(', ') + '.' };
+  const g = (f, k) => String(f[col[k]] == null ? '' : f[col[k]]).trim();
+  return { filas: tabla.slice(1).map(f => ({ inst: g(f, 'instalacion'), zona: g(f, 'zona'), equipo: g(f, 'equipo'), archivo: g(f, 'archivo'), tipo: g(f, 'tipo'), formato: g(f, 'formato').toUpperCase(), enlace: g(f, 'enlace'), fecha: _docFechaISO(g(f, 'fecha')), carpeta: col.enlacecarpeta === undefined ? '' : g(f, 'enlacecarpeta') })).filter(f => f.equipo) };
+}
+function _docsAgrupar(filas) {
+  const m = {}; let omitidos = 0;
+  filas.forEach(f => {
+    const ek = _docKey(f.equipo); if (!ek) return;
+    const zk = _docKeyZona(f.zona) || '_', g = m[ek + '|' + zk] = m[ek + '|' + zk] || { ek, zk, equipo: f.equipo, zona: f.zona, docs: [], names: new Set() }; g.names.add(f.equipo); if (!g.carpeta && /^https:\/\//i.test(f.carpeta || '')) g.carpeta = f.carpeta;
+    if (/^pendiente$/i.test(f.tipo) || _histNorm(f.archivo) === 'carpeta vacia') return;      // carpeta de equipo aún sin documentos
+    if (!/^https:\/\//i.test(f.enlace)) { omitidos++; return; }
+    if (g.docs.some(d => d.u === f.enlace)) return;
+    const d = { t: f.tipo || f.archivo, f: f.formato && f.formato !== '-' ? f.formato : '', u: f.enlace }; if (f.fecha) d.m = f.fecha;
+    g.docs.push(d);
+  });
+  return { grupos: Object.values(m), omitidos };
+}
+function _docsInforme(grupos) {
+  const eqs = ((window.equiposDb && window.equiposDb.equiposGuardados) || []).filter(Boolean), porEq = {};
+  grupos.forEach(g => { (porEq[g.ek] = porEq[g.ek] || []).push(g); });
+  const claves = Object.keys(porEq), enlazados = new Set(), sinCarpeta = [];
+  eqs.forEach(e => { const hit = _nombresDeEquipo(e.equipo).map(n => _docKey(n)).find(k => porEq[k]); if (hit) enlazados.add(hit); else sinCarpeta.push(e.equipo); });
+  return { equipos: grupos.length, conDocs: grupos.filter(g => g.docs.length).length, vacios: grupos.filter(g => !g.docs.length).length,
+    docs: grupos.reduce((s, g) => s + g.docs.length, 0), ambiguos: claves.filter(k => porEq[k].length > 1).map(k => porEq[k][0].equipo),
+    sinCarpeta, carpetasSueltas: claves.filter(k => !enlazados.has(k)).map(k => porEq[k][0].equipo), enlazados: enlazados.size, appTotal: eqs.length, parecidos: grupos.filter(g => g.names && g.names.size > 1).map(g => [...g.names].join(' ≈ ')) };
+}
+async function _docsGuardar(grupos, instNombre) {
+  const obj = { _meta: { act: new Date().toISOString(), i: instNombre, e: grupos.length, n: grupos.reduce((s, g) => s + g.docs.length, 0), por: localStorage.getItem('usuarioNombre') || '' } };
+  grupos.forEach(g => { (obj[g.ek] = obj[g.ek] || {})[g.zk] = Object.assign({ e: g.equipo, z: g.zona }, g.docs.length ? { d: g.docs } : { v: 1 }, g.carpeta ? { c: g.carpeta } : {}); });
+  obj._idx = {}; grupos.forEach(g => { obj._idx[g.ek + '~' + g.zk] = g.docs.length; });
+  const kb = JSON.stringify(obj).length / 1024;
+  if (kb > 8000) throw new Error('El manifiesto es demasiado grande (' + Math.round(kb) + ' KB).');
+  await realDb.ref(`instalaciones/${INST()}/documentos`).set(obj);
+  Object.keys(_DOC_CACHE).forEach(k => delete _DOC_CACHE[k]);
+  return Math.round(kb);
+}
+// ---- Contador «📁 N» en la lista de equipos y vista «Equipos sin documentación» -----------
+// Usan un índice pequeño (documentos/_idx: clave de equipo~zona → nº de archivos) que se importa con el manifiesto
+// y se lee una sola vez por sesión; no se descarga ningún documento.
+function _docsIdx() {
+  if (!_DOC_CACHE._idxP) _DOC_CACHE._idxP = realDb.ref(`instalaciones/${INST()}/documentos/_idx`).once('value').then(s => s.val() || null).catch(() => null);
+  return _DOC_CACHE._idxP;
+}
+// nº de archivos del equipo según el índice: número, 0 (carpeta vacía) o null (sin carpeta)
+function _docsN(idx, nombre, zona) {
+  const kz = _docKeyZona(zona), claves = Object.keys(idx || {});
+  for (const k of _nombresDeEquipo(nombre).map(n => _docKey(n)).filter(Boolean)) {
+    const ks = claves.filter(x => x.startsWith(k + '~'));
+    if (!ks.length) continue;
+    if (ks.length === 1) return idx[ks[0]];
+    return idx[k + '~' + kz] !== undefined ? idx[k + '~' + kz] : null;
+  }
+  return null;
+}
+async function _docsContador(div) {
+  const b = div.querySelector('.eq-doc-n'); if (!b) return;
+  const idx = await _docsIdx(); if (!idx) return;
+  const eq = ((window.equiposDb && window.equiposDb.equiposGuardados) || [])[div.dataset.equipoIndex], n = _docsN(idx, b.dataset.eq, eq && eq.zona);
+  if (n == null) { b.textContent = 'sin 📁'; b.className = 'eq-doc-n eq-doc-no'; b.title = 'Sin carpeta en la biblioteca documental'; }
+  else if (n === 0) { b.textContent = '📁 0'; b.className = 'eq-doc-n eq-doc-cero'; b.title = 'Carpeta vacía'; }
+  else { b.textContent = '📁 ' + n; b.className = 'eq-doc-n eq-doc-ok'; b.title = n + ' documento(s)'; }
+}
+window.documentacionHuecos = async function () {
+  const c = _crearPopup('Equipos sin documentación');
+  c.innerHTML = '<p class="doc-vacio">Cargando…</p>';
+  const idx = await _docsIdx();
+  if (!idx) { c.innerHTML = '<p class="doc-vacio">La biblioteca documental todavía no se ha importado en esta instalación, o hay que volver a importarla para activar el índice.</p>'; return; }
+  const filas = ((window.equiposDb && window.equiposDb.equiposGuardados) || []).filter(e => e && e.equipo).map(e => {
+    const n = _docsN(idx, e.equipo, e.zona);
+    return { familia: e.familia || '(Sin familia)', zona: e.zona || '(Sin zona)', equipo: e.equipo, estado: n == null ? 'sin' : n === 0 ? 'vacia' : 'ok' };
+  });
+  const cuenta = k => filas.filter(f => f.estado === k).length, activo = { sin: true, vacia: true, ok: false };
+  const ETQ = { sin: 'Sin carpeta', vacia: 'Carpeta vacía', ok: 'Con documentos' };
+  const pintar = () => {
+    const vis = filas.filter(f => activo[f.estado]).sort((a, b) => (a.familia + a.zona + a.equipo).localeCompare(b.familia + b.zona + b.equipo, undefined, { numeric: true, sensitivity: 'base' }));
+    let ant = '', h = '';
+    vis.forEach(f => { const g = f.familia + ' › ' + f.zona; if (g !== ant) { h += '<h4 class="doc-zona">' + _h(g) + '</h4>'; ant = g; } h += '<div class="doc-hueco"><span>' + _h(f.equipo) + '</span><small>' + ETQ[f.estado] + '</small></div>'; });
+    c.querySelector('#huecosLista').innerHTML = h || '<p class="doc-vacio">Nada que mostrar con este filtro.</p>';
+    c.querySelector('#huecosCsv').textContent = '⬇ Descargar lista (' + vis.length + ')';
+  };
+  c.innerHTML = '<p class="txt-secondary-sm">' + filas.length + ' equipos en la app. Pulsa un filtro para mostrar u ocultar.</p><div class="doc-chips">'
+    + ['sin', 'vacia', 'ok'].map(k => '<button type="button" class="doc-chip' + (activo[k] ? ' on' : '') + '" data-k="' + k + '">' + ETQ[k] + ' (' + cuenta(k) + ')</button>').join('')
+    + '</div><div id="huecosLista"></div><button type="button" class="button" id="huecosCsv"></button>';
+  c.querySelectorAll('.doc-chip').forEach(b => b.addEventListener('click', () => { activo[b.dataset.k] = !activo[b.dataset.k]; b.classList.toggle('on', activo[b.dataset.k]); pintar(); }));
+  c.querySelector('#huecosCsv').addEventListener('click', () => {
+    const q = s => '"' + String(s).replace(/"/g, '""') + '"', vis = filas.filter(f => activo[f.estado]);
+    const csv = ['familia;zona;equipo;estado'].concat(vis.map(f => [f.familia, f.zona, f.equipo, ETQ[f.estado]].map(q).join(';'))).join('\r\n');
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8' })); a.download = 'equipos_sin_documentacion.csv';
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
+  pintar();
+};
+window.documentacionImportar = async function () {
+  if (localStorage.getItem('usuarioRol') !== 'admin') { alert('Solo el administrador puede importar la documentación.'); return; }
+  const c = _crearPopup('Importar documentación');
+  c.innerHTML = '<p class="txt-secondary-sm">Pega el manifiesto (copiado de Google Sheets) o elige el archivo CSV descargado. Se sustituirá toda la documentación de la instalación activa.</p>'
+    + '<div class="form-group"><input type="file" id="docsFile" accept=".csv,.tsv,.txt"></div>'
+    + '<div class="form-group"><textarea id="docsTexto" rows="5" placeholder="Pega aquí las filas del manifiesto…"></textarea></div>'
+    + '<button type="button" class="button" id="docsAnalizar">🔍 Analizar</button><div id="docsResultado"></div>';
+  const res = c.querySelector('#docsResultado'), mostrar = h => { res.innerHTML = h; };
+  let activa = INST();
+  try { const m = await _instalacionesMeta(); if (m && m[INST()] && m[INST()].nombre) activa = m[INST()].nombre; } catch (e) { /* se usa el identificador */ }
+  c.querySelector('#docsFile').addEventListener('change', ev => { const f = ev.target.files[0]; if (!f) return; const r = new FileReader(); r.onload = () => { c.querySelector('#docsTexto').value = r.result; }; r.readAsText(f); });
+  c.querySelector('#docsAnalizar').addEventListener('click', () => {
+    const lec = _docsLeer(c.querySelector('#docsTexto').value);
+    if (lec.error) { mostrar('<p class="doc-error">' + _h(lec.error) + '</p>'); return; }
+    const insts = [...new Set(lec.filas.map(f => f.inst).filter(Boolean))];
+    if (!insts.length) { mostrar('<p class="doc-error">La columna «Instalacion» está vacía.</p>'); return; }
+    const pre = insts.find(i => _docKey(i) === _docKey(activa));
+    mostrar('<div class="form-group"><label for="docsInst">Instalación del manifiesto que se importa en «' + _h(activa) + '»</label><select id="docsInst">'
+      + (pre ? '' : '<option value="">— elige —</option>') + insts.map(i => '<option value="' + _h(i) + '"' + (i === pre ? ' selected' : '') + '>' + _h(i) + '</option>').join('') + '</select></div><div id="docsInforme"></div>');
+    const inf = res.querySelector('#docsInforme'), sel = res.querySelector('#docsInst');
+    const pintar = () => {
+      if (!sel.value) { inf.innerHTML = ''; return; }
+      const ag = _docsAgrupar(lec.filas.filter(f => f.inst === sel.value)), r = _docsInforme(ag.grupos);
+      const lista = (t, a) => a.length ? '<details class="doc-det"><summary>' + t + ' (' + a.length + ')</summary><p>' + a.slice(0, 15).map(_h).join(' · ') + (a.length > 15 ? ' · …' : '') + '</p></details>' : '';
+      inf.innerHTML = '<ul class="doc-informe"><li><b>' + r.equipos + '</b> equipos en el manifiesto: <b>' + r.conDocs + '</b> con documentos (' + r.docs + ' archivos) y <b>' + r.vacios + '</b> sin documentación todavía.</li>'
+        + '<li><b>' + r.enlazados + '</b> de los <b>' + r.appTotal + '</b> equipos de la app tienen carpeta.</li>'
+        + (ag.omitidos ? '<li>' + ag.omitidos + ' archivos omitidos por no tener enlace https válido.</li>' : '')
+        + '<li>' + (ag.grupos.some(g => g.carpeta) ? '<b>' + ag.grupos.filter(g => g.carpeta).length + '</b> equipos con enlace de carpeta.' : 'Sin columna «EnlaceCarpeta»: no habrá botón «Abrir carpeta».') + '</li></ul>'
+        + lista('⚠ Carpetas con nombres casi idénticos (se unen en una)', r.parecidos) + lista('⚠ Nombres repetidos en varias zonas', r.ambiguos) + lista('Equipos de la app sin carpeta', r.sinCarpeta) + lista('Carpetas sin equipo en la app', r.carpetasSueltas)
+        + '<button type="button" class="button" id="docsImportar">⬆ Importar ' + r.equipos + ' equipos</button>';
+      inf.querySelector('#docsImportar').addEventListener('click', async ev => {
+        if (!confirm('Se sustituirá TODA la documentación de «' + activa + '» por la de «' + sel.value + '» (' + r.equipos + ' equipos, ' + r.docs + ' archivos). ¿Continuar?')) return;
+        ev.target.disabled = true;
+        try { const kb = await _docsGuardar(ag.grupos, sel.value); mostrar('<p class="doc-ok">✔ Importado: ' + r.equipos + ' equipos y ' + r.docs + ' archivos (' + kb + ' KB).</p>'); }
+        catch (e) { ev.target.disabled = false; mostrar('<p class="doc-error">No se pudo guardar: ' + _h(e.message) + '. Comprueba que las reglas de Firebase incluyen el nodo «documentos».</p>'); }
+      });
+    };
+    sel.addEventListener('change', pintar); pintar();
+  });
+};
 
 // Función de navegación global (llamada desde onclick en HTML generado)
 window._equiposNavIr = function(paso, familia, zona) {
@@ -8630,7 +8894,7 @@ function _cqMontar() {
   let abierto = null;
   let grupoActual = null;
   let subActual = null;
-  const filtro = { texto: '', cat: 'ubic', fam: '', orden: 'nombre', limite: PAGINA };
+  const filtro = { texto: '', cat: 'fam', fam: '', orden: 'nombre', limite: PAGINA };
   // Vista de la lista: compacta (por defecto) o cómoda; se recuerda en este dispositivo
   let compacta = (() => { try { return localStorage.getItem('almDensidad') !== 'comoda'; } catch (e) { return true; } })();
   // Dentro de una leja o contenedor todos los artículos comparten ubicación: no hace falta repetirla en cada fila
@@ -8729,8 +8993,8 @@ function _cqMontar() {
 
   function pintarCabecera() {
     const b = baseItems(), n = b.length, bajo = b.filter(bajoMinimo).length;
-    const nGrupos = new Set(b.map(grupoDe)).size;
-    const chips = [['ubic', 'Ubicaciones', nGrupos], ['todo', 'Todo', n], ['bajo', 'Por reponer', bajo], ['equipos', 'Recambios de equipos', window._almEqN == null ? '' : window._almEqN]];
+    const nGrupos = new Set(b.map(grupoDe)).size, nFam = new Set(items.map(a => a.categoria)).size;
+    const chips = [['fam', 'Familias', nFam], ['todo', 'Todo', n], ['bajo', 'Por reponer', bajo], ['equipos', 'Recambios de equipos', window._almEqN == null ? '' : window._almEqN], ['ubic', 'Ubicaciones', nGrupos]];
     const cont = el('almacenChips');
     if (cont) cont.innerHTML = chips.map(c => '<button type="button" class="alm-chip' + (filtro.cat === c[0] ? ' alm-chip-on' : '') + ((c[0] === 'bajo' && c[2]) || (c[0] === 'equipos' && typeof window._almEqBajoN === 'function' && window._almEqBajoN() > 0) ? ' alm-chip-alerta' : '') + '" data-cat="' + c[0] + '">' + c[1] + (c[2] === '' ? '' : ' (' + c[2] + ')') + '</button>').join('');
     const est = el('almacenEstado');
@@ -8751,7 +9015,7 @@ function _cqMontar() {
   }
   function pintarFamilias() {
     const cont = el('almacenFamilias'); if (!cont) return;
-    if (filtro.cat === 'equipos' || !items.length) { cont.innerHTML = ''; return; }
+    if (filtro.cat === 'equipos' || !items.length || (filtro.cat === 'fam' && norm(filtro.texto).trim() === '')) { cont.innerHTML = ''; return; }
     const c = conteoFamilias(), total = Object.keys(c).reduce((s, k) => s + c[k], 0);
     const chip = (v, txt, n) => '<button type="button" class="alm-fam' + (filtro.fam === v ? ' on' : '') + '" data-fam="' + v + '">' + _h(txt) + ' <b>' + n + '</b></button>';
     cont.innerHTML = chip('', 'Todas', total) + Object.keys(CATS).filter(k => c[k] || filtro.fam === k).map(k => chip(k, CATS[k], c[k] || 0)).join('');
@@ -8789,6 +9053,19 @@ function _cqMontar() {
     }).join('') + '</div>';
   }
 
+  // Entrada por familias: tarjetas con icono, nº de artículos y cuántos están por reponer
+  const ICONO_FAM = { recambio: '🔩', taller: '🛠', laboratorio: '🧪', pintura: '🎨', limpieza: '🧽', electricidad: '⚡', otro: '📦' };
+  function htmlTarjetasFam() {
+    const m = resumen(items, a => a.categoria, false);
+    return '<div class="alm-grupos alm-grupos-fam">' + Object.keys(CATS).filter(k => m.has(k)).map(k => {
+      const o = m.get(k);
+      return '<button type="button" class="alm-grupo' + (o.bajo ? ' alm-grupo-alerta' : '') + '" data-fam="' + k + '"><strong>' + ICONO_FAM[k] + ' ' + _h(CATS[k]) + '</strong><span>' + o.n + ' artículo(s)</span>' + (o.bajo ? '<em>' + o.bajo + ' por reponer</em>' : '') + '</button>';
+    }).join('') + '</div>';
+  }
+  function htmlNavFam(k, n) {
+    return '<div class="alm-nav"><button type="button" class="alm-volver" data-accion="volver-fam">‹ Familias</button><strong>' + (ICONO_FAM[k] || '') + ' ' + _h(CATS[k] || k) + '</strong><span>' + n + ' artículo(s)</span></div>';
+  }
+
   function htmlNav(titulo, n, atras, acciones) {
     return '<div class="alm-nav"><button type="button" class="alm-volver" data-accion="volver">‹ ' + _h(atras) + '</button><strong>' + _h(titulo) + '</strong><span>' + n + ' artículo(s)</span>' +
       (acciones ? '<button type="button" class="alm-volver alm-accion" data-accion="anadir-aqui">+ Añadir aquí</button><button type="button" class="alm-volver alm-accion" data-accion="mover">✎ Mover / renombrar</button>' : '') + '</div>';
@@ -8804,9 +9081,10 @@ function _cqMontar() {
     if (modoEq) { if (orden) orden.style.display = 'none'; cont.innerHTML = ''; return; }
     if (!items.length) { if (orden) orden.style.display = 'none'; cont.innerHTML = '<p class="alm-vacio">Aún no hay artículos en el almacén. Añade el primero con «+ Añadir artículo» o importa un CSV.</p>'; return; }
     const buscando = norm(filtro.texto).trim() !== '';
-    const porUbic = !buscando && filtro.cat === 'ubic';
-    if (orden) orden.style.display = porUbic ? 'none' : '';
+    const porUbic = !buscando && filtro.cat === 'ubic', porFam = !buscando && filtro.cat === 'fam';
+    if (orden) orden.style.display = porUbic || (porFam && !filtro.fam) ? 'none' : '';
     if (porUbic && !grupoActual) { cont.innerHTML = htmlTarjetas(resumen(baseItems(), grupoDe, true), 'g'); return; }
+    if (porFam && !filtro.fam) { cont.innerHTML = htmlTarjetasFam(); return; }
     let l = filtrados(), cab = '', tarjetas = '', titulo = '';
     if (porUbic) {
       const enGrupo = l.filter(a => grupoDe(a) === grupoActual);
@@ -8823,6 +9101,7 @@ function _cqMontar() {
         if (cs.size) { tarjetas = '<h4 class="alm-sec">Contenedores (' + cs.size + ')</h4>' + htmlTarjetas(cs, 's'); if (l.length) titulo = '<h4 class="alm-sec">En la leja (' + l.length + ')</h4>'; }
       }
     }
+    if (porFam && filtro.fam) cab = htmlNavFam(filtro.fam, l.length);
     if (filtro.cat === 'bajo' && !buscando) {
       const faltan = l.filter(a => !abierta(a)).length;
       cab = '<div class="alm-barra-rep"><span>' + l.length + ' por reponer' + (l.length - faltan ? ' · ' + (l.length - faltan) + ' ya pedidos' : '') + '</span>' +
@@ -8860,6 +9139,9 @@ function _cqMontar() {
     pintar();
   }
   window.almacenAlEntrar = async function () {
+    // Al entrar en el Almacén se empieza siempre por las familias
+    filtro.cat = 'fam'; filtro.fam = ''; filtro.texto = ''; filtro.limite = PAGINA; grupoActual = null; subActual = null; abierto = null;
+    const _bq = el('almacenBuscador'), _sf = el('almacenFamilia'); if (_bq) _bq.value = ''; if (_sf) _sf.value = '';
     const antes = cargadoEn;
     await cargar(false);
     if (cargadoEn === antes) { await refrescarCompras(); pintar(); }   // los artículos siguen en caché, pero el estado de compra se lee siempre fresco
@@ -9114,23 +9396,26 @@ function _cqMontar() {
     const lista = el('almacenLista');
     if (!lista || lista.dataset.listo) return;
     lista.dataset.listo = '1';
-    el('almacenBuscador').addEventListener('input', e => { filtro.texto = e.target.value; filtro.limite = PAGINA; pintarLista(); });
+    el('almacenBuscador').addEventListener('input', e => { filtro.texto = e.target.value; filtro.limite = PAGINA; pintar(); });
     const _bd = el('almacenBtnDensidad');
     if (_bd) _bd.addEventListener('click', () => { compacta = !compacta; try { localStorage.setItem('almDensidad', compacta ? 'compacta' : 'comoda'); } catch (e) { /* sin almacenamiento: dura solo esta sesión */ } pintar(); });
     el('almacenFamilia').addEventListener('change', e => { filtro.fam = e.target.value; filtro.limite = PAGINA; pintar(); });
     const _ff = el('almacenFamilias');
     if (_ff) _ff.addEventListener('click', e => { const b = e.target.closest('.alm-fam'); if (!b) return; filtro.fam = filtro.fam === b.dataset.fam ? '' : b.dataset.fam; const s = el('almacenFamilia'); if (s) s.value = filtro.fam; filtro.limite = PAGINA; pintar(); });
     el('almacenOrden').addEventListener('change', e => { filtro.orden = e.target.value; filtro.limite = PAGINA; pintarLista(); });
-    el('almacenChips').addEventListener('click', e => { const b = e.target.closest('.alm-chip'); if (!b) return; filtro.cat = b.dataset.cat; filtro.limite = PAGINA; abierto = null; if (filtro.cat === 'ubic') { grupoActual = null; subActual = null; } pintar(); });
+    el('almacenChips').addEventListener('click', e => { const b = e.target.closest('.alm-chip'); if (!b) return; filtro.cat = b.dataset.cat; filtro.limite = PAGINA; abierto = null; if (filtro.cat === 'ubic') { grupoActual = null; subActual = null; } if (filtro.cat === 'fam') { filtro.fam = ''; const s = el('almacenFamilia'); if (s) s.value = ''; } pintar(); });
     el('almacenBtnRefrescar').addEventListener('click', () => cargar(true));
     el('almacenBtnAnadir').addEventListener('click', anadir);
     el('almacenBtnImportar').addEventListener('click', importarCSV);
     el('almacenBtnExportar').addEventListener('click', exportarCSV);
     lista.addEventListener('click', e => {
+      const gf = e.target.closest('.alm-grupo[data-fam]');
+      if (gf) { filtro.fam = gf.dataset.fam; const s = el('almacenFamilia'); if (s) s.value = filtro.fam; filtro.limite = PAGINA; abierto = null; pintar(); return; }
       const g = e.target.closest('.alm-grupo');
       if (g) { if (g.dataset.s !== undefined) subActual = g.dataset.s; else { grupoActual = g.dataset.g; subActual = null; } filtro.limite = PAGINA; pintarLista(); return; }
       const b = e.target.closest('[data-accion]'); if (!b) return;
       if (b.dataset.accion === 'volver') { if (subActual) subActual = null; else grupoActual = null; abierto = null; pintarLista(); return; }
+      if (b.dataset.accion === 'volver-fam') { filtro.fam = ''; const s = el('almacenFamilia'); if (s) s.value = ''; filtro.limite = PAGINA; abierto = null; pintar(); return; }
       if (b.dataset.accion === 'pedir-todo') { pedirTodo(); return; }
       if (b.dataset.accion === 'anadir-aqui') { anadirAqui(); return; }
       if (b.dataset.accion === 'mover') { mover(); return; }
