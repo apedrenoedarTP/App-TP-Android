@@ -1806,6 +1806,21 @@ details.plegable > .plegable-cuerpo { padding: 18px 18px 6px; }
 .alm-grupos-fam { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
 .alm-grupos-fam .alm-grupo { padding: 12px 14px; }
 .alm-grupos-fam .alm-grupo strong { font-size: 1.05rem; }
+.alm-gestion { display: block; margin: 14px auto 0; }
+.fam-fila { display: flex; align-items: center; gap: 10px; padding: 8px 2px; border-bottom: 1px solid var(--border); }
+.fam-fila span { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
+.fam-fila small { flex: 0 0 auto; color: var(--text-muted); }
+.fam-del, .fam-no { flex: 0 0 auto; min-height: 36px; padding: 6px 12px; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--text-primary); font: inherit; font-size: .82rem; cursor: pointer; }
+.fam-del:hover { border-color: var(--red); }
+.fam-confirm { margin: 12px 0; padding: 12px; border: 1px solid var(--red); border-radius: 10px; }
+.fam-confirm p { margin: 0 0 8px; }
+.fam-alta input, .fam-confirm select { background: var(--bg-surface); border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--text-primary); font-family: var(--font-body); font-size: .95rem; padding: 10px 14px; }
+.fam-confirm select { width: 100%; margin-bottom: 8px; }
+.fam-confirm select option { background: var(--bg-surface); }
+.fam-alta { display: flex; gap: 8px; align-items: stretch; margin: 8px 0; }
+.fam-alta #famIcono { flex: 0 0 64px; width: 64px; padding: 10px 4px; text-align: center; }
+.fam-alta #famNombre { flex: 1 1 0; min-width: 0; }
+.fam-alta .button, .fam-confirm .button { flex: 0 0 auto; width: auto; }
 
 /* ===== ALMACÉN: leja y contenedor (añadir al final de almacen_vistas.css / styles.css) ===== */
 .alm-sec { margin: 16px 0 8px; font-family: var(--font-display); font-size: 1rem; letter-spacing: .04em; color: var(--text-secondary); }
