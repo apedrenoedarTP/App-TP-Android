@@ -8993,7 +8993,7 @@ function _cqMontar() {
 
   function pintarCabecera() {
     const b = baseItems(), n = b.length, bajo = b.filter(bajoMinimo).length;
-    const nGrupos = new Set(b.map(grupoDe)).size, nFam = new Set(items.map(a => a.categoria)).size;
+    const nGrupos = new Set(b.map(grupoDe)).size, nFam = Object.keys(CATS).length;
     const chips = [['fam', 'Familias', nFam], ['todo', 'Todo', n], ['bajo', 'Por reponer', bajo], ['equipos', 'Recambios de equipos', window._almEqN == null ? '' : window._almEqN], ['ubic', 'Ubicaciones', nGrupos]];
     const cont = el('almacenChips');
     if (cont) cont.innerHTML = chips.map(c => '<button type="button" class="alm-chip' + (filtro.cat === c[0] ? ' alm-chip-on' : '') + ((c[0] === 'bajo' && c[2]) || (c[0] === 'equipos' && typeof window._almEqBajoN === 'function' && window._almEqBajoN() > 0) ? ' alm-chip-alerta' : '') + '" data-cat="' + c[0] + '">' + c[1] + (c[2] === '' ? '' : ' (' + c[2] + ')') + '</button>').join('');
@@ -9002,6 +9002,7 @@ function _cqMontar() {
     const bd = el('almacenBtnDensidad');
     if (bd) { bd.textContent = compacta ? '▤ Vista compacta' : '☰ Vista cómoda'; bd.setAttribute('aria-pressed', compacta ? 'true' : 'false'); bd.title = 'Cambiar entre vista compacta y cómoda'; }
     pintarFamilias();
+    poblarSelectFamilias();
     const dl = el('almacen-ubicaciones');
     if (dl) dl.innerHTML = [...new Set(items.map(a => normUbic(a.ubicacion)).filter(Boolean))].sort().map(u => '<option value="' + _h(u) + '">').join('');
   }
@@ -9057,14 +9058,98 @@ function _cqMontar() {
   const ICONO_FAM = { recambio: '🔩', taller: '🛠', laboratorio: '🧪', pintura: '🎨', limpieza: '🧽', electricidad: '⚡', otro: '📦' };
   function htmlTarjetasFam() {
     const m = resumen(items, a => a.categoria, false);
-    return '<div class="alm-grupos alm-grupos-fam">' + Object.keys(CATS).filter(k => m.has(k)).map(k => {
-      const o = m.get(k);
+    return '<div class="alm-grupos alm-grupos-fam">' + Object.keys(CATS).map(k => {
+      const o = m.get(k) || { n: 0, bajo: 0 };
       return '<button type="button" class="alm-grupo' + (o.bajo ? ' alm-grupo-alerta' : '') + '" data-fam="' + k + '"><strong>' + ICONO_FAM[k] + ' ' + _h(CATS[k]) + '</strong><span>' + o.n + ' artículo(s)</span>' + (o.bajo ? '<em>' + o.bajo + ' por reponer</em>' : '') + '</button>';
     }).join('') + '</div>';
   }
   function htmlNavFam(k, n) {
     return '<div class="alm-nav"><button type="button" class="alm-volver" data-accion="volver-fam">‹ Familias</button><strong>' + (ICONO_FAM[k] || '') + ' ' + _h(CATS[k] || k) + '</strong><span>' + n + ' artículo(s)</span></div>';
   }
+
+  // ── Familias editables (solo el administrador las crea y elimina) ──────────────
+  // CATS sigue siendo el objeto que usa todo el módulo; aquí se rellena desde Firebase (o con las de serie si aún no hay ninguna).
+  const CATS_BASE = Object.assign({}, CATS), ICONO_BASE = Object.assign({}, ICONO_FAM);
+  const rutaFam = () => 'instalaciones/' + INST() + '/almacenFamilias';
+  function aplicarFamilias(v) {
+    const lista = v && typeof v === 'object' ? Object.keys(v).filter(k => v[k] && v[k].n).sort((a, b) => (v[a].o || 0) - (v[b].o || 0)).map(k => [k, v[k].n, v[k].i || '📁']) : [];
+    Object.keys(CATS).forEach(k => delete CATS[k]); Object.keys(ICONO_FAM).forEach(k => delete ICONO_FAM[k]);
+    if (!lista.length) { Object.assign(CATS, CATS_BASE); Object.assign(ICONO_FAM, ICONO_BASE); }
+    else lista.forEach(([k, n, i]) => { CATS[k] = n; ICONO_FAM[k] = i; });
+    if (filtro.fam && !CATS[filtro.fam]) filtro.fam = '';
+  }
+  const listaFam = () => Object.keys(CATS).map(k => [k, CATS[k], ICONO_FAM[k] || '📁']);
+  // Texto o clave → familia existente (importación CSV, formularios, datos antiguos)
+  function famDeTexto(t) {
+    t = norm(String(t || '')).trim();
+    const k = Object.keys(CATS).find(x => norm(x) === t || norm(CATS[x]) === t);
+    if (k) return k;
+    const viejo = /^lab/.test(t) ? 'laboratorio' : /^pint/.test(t) ? 'pintura' : /^elec/.test(t) ? 'electricidad' : /^limp/.test(t) ? 'limpieza' : /^(tall|cons)/.test(t) ? 'taller' : /^otro/.test(t) ? 'otro' : 'recambio';
+    return CATS[viejo] ? viejo : (CATS.otro ? 'otro' : Object.keys(CATS)[0]);
+  }
+  function poblarSelectFamilias() {
+    const s = el('almacenNuevaFamilia'); if (!s) return;
+    const ant = s.value;
+    s.innerHTML = Object.keys(CATS).map(k => '<option value="' + _h(k) + '">' + _h(CATS[k]) + '</option>').join('');
+    s.value = CATS[ant] ? ant : famDeTexto('');
+  }
+  async function guardarFamilias(lista) {
+    const obj = {}; lista.forEach(([k, n, i], idx) => { obj[k] = { n, i, o: idx }; });
+    await realDb.ref(rutaFam()).set(obj);
+    aplicarFamilias(obj);
+  }
+  async function crearFamilia(nombre, icono) {
+    nombre = String(nombre || '').trim().replace(/\s+/g, ' ');
+    if (!nombre) throw new Error('Escribe un nombre para la familia.');
+    if (nombre.length > 30) throw new Error('El nombre admite 30 caracteres como máximo.');
+    if (Object.values(CATS).some(v => norm(v) === norm(nombre))) throw new Error('Ya existe una familia con ese nombre.');
+    const base = norm(nombre).replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'fam'; let k = base, n = 2;
+    while (CATS[k]) k = base + '-' + n++;
+    await guardarFamilias(listaFam().concat([[k, nombre, String(icono || '').trim().slice(0, 8) || '📁']]));
+  }
+  // Elimina una familia; sus artículos pasan antes a la familia de destino (primero se mueven, después se borra la familia)
+  async function eliminarFamilia(k, destino) {
+    if (Object.keys(CATS).length <= 1) throw new Error('Tiene que quedar al menos una familia.');
+    const afectados = items.filter(a => a.categoria === k);
+    if (afectados.length) {
+      if (!CATS[destino] || destino === k) throw new Error('Elige la familia a la que pasar sus artículos.');
+      const t = ahora(), upd = {};
+      afectados.forEach(a => { upd[a.id + '/categoria'] = destino; upd[a.id + '/actualizado'] = t; upd[a.id + '/por'] = quien(); });
+      await realDb.ref(ruta()).update(upd);
+      afectados.forEach(a => { a.categoria = destino; a.actualizado = t; a.por = quien(); });
+    }
+    await guardarFamilias(listaFam().filter(f => f[0] !== k));
+  }
+  window.gestionarFamilias = function () {
+    if (!esAdmin()) { alert('Solo el administrador puede gestionar las familias.'); return; }
+    const c = _crearPopup('Familias del almacén');
+    let pend = null, msg = '';
+    const pintarDialogo = () => {
+      const cuenta = k => items.filter(a => a.categoria === k).length;
+      const otras = k => Object.keys(CATS).filter(x => x !== k).map(x => '<option value="' + _h(x) + '">' + _h(CATS[x]) + '</option>').join('');
+      c.innerHTML = '<p class="txt-secondary-sm">Las familias organizan la entrada del almacén. Al eliminar una, sus artículos se pasan a otra.</p><div id="famFilas">'
+        + listaFam().map(([k, nom, ico]) => '<div class="fam-fila"><span>' + _h(ico) + ' ' + _h(nom) + '</span><small>' + cuenta(k) + ' artículo(s)</small><button type="button" class="fam-del" data-k="' + _h(k) + '">🗑 Eliminar</button></div>').join('') + '</div>'
+        + (pend ? '<div class="fam-confirm"><p>«' + _h(CATS[pend]) + '» tiene ' + cuenta(pend) + ' artículo(s). Pasarlos a:</p><select id="famDestino">' + otras(pend) + '</select><div><button type="button" class="button" id="famMover">Mover y eliminar</button> <button type="button" class="fam-no" id="famNo">Cancelar</button></div></div>' : '')
+        + '<h4 class="alm-sec">Nueva familia</h4><div class="fam-alta"><input type="text" id="famIcono" maxlength="8" value="📁" aria-label="Icono"><input type="text" id="famNombre" maxlength="30" placeholder="Nombre (ej. EPIs)" aria-label="Nombre de la familia"><button type="button" class="button" id="famCrear">+ Crear</button></div><div id="famMsg">' + msg + '</div>';
+    };
+    const fin = (ok, texto) => { msg = '<p class="' + (ok ? 'doc-ok' : 'doc-error') + '">' + _h(texto) + '</p>'; pend = null; pintar(); pintarDialogo(); };
+    c.addEventListener('click', async ev => {
+      const del = ev.target.closest('.fam-del'), crear = ev.target.closest('#famCrear'), mover = ev.target.closest('#famMover'), no = ev.target.closest('#famNo');
+      try {
+        if (no) { pend = null; msg = ''; pintarDialogo(); return; }
+        if (crear) { const nom = c.querySelector('#famNombre').value; await crearFamilia(nom, c.querySelector('#famIcono').value); fin(true, '✔ Familia creada.'); return; }
+        if (del) {
+          const k = del.dataset.k;
+          if (Object.keys(CATS).length <= 1) { fin(false, 'Tiene que quedar al menos una familia.'); return; }
+          if (items.some(a => a.categoria === k)) { pend = k; msg = ''; pintarDialogo(); return; }
+          if (!confirm('¿Eliminar la familia «' + CATS[k] + '»?')) return;
+          await eliminarFamilia(k, null); fin(true, '✔ Familia eliminada.'); return;
+        }
+        if (mover) { const k = pend; await eliminarFamilia(k, c.querySelector('#famDestino').value); fin(true, '✔ Familia eliminada y artículos movidos.'); }
+      } catch (e) { fin(false, e.message); }
+    });
+    pintarDialogo();
+  };
 
   function htmlNav(titulo, n, atras, acciones) {
     return '<div class="alm-nav"><button type="button" class="alm-volver" data-accion="volver">‹ ' + _h(atras) + '</button><strong>' + _h(titulo) + '</strong><span>' + n + ' artículo(s)</span>' +
@@ -9084,7 +9169,7 @@ function _cqMontar() {
     const porUbic = !buscando && filtro.cat === 'ubic', porFam = !buscando && filtro.cat === 'fam';
     if (orden) orden.style.display = porUbic || (porFam && !filtro.fam) ? 'none' : '';
     if (porUbic && !grupoActual) { cont.innerHTML = htmlTarjetas(resumen(baseItems(), grupoDe, true), 'g'); return; }
-    if (porFam && !filtro.fam) { cont.innerHTML = htmlTarjetasFam(); return; }
+    if (porFam && !filtro.fam) { cont.innerHTML = htmlTarjetasFam() + (esAdmin() ? '<button type="button" class="button alm-gestion" data-accion="gestion-fam">⚙ Gestionar familias</button>' : ''); return; }
     let l = filtrados(), cab = '', tarjetas = '', titulo = '';
     if (porUbic) {
       const enGrupo = l.filter(a => grupoDe(a) === grupoActual);
@@ -9127,10 +9212,11 @@ function _cqMontar() {
     if (!forzar && cargadoEn && Date.now() - cargadoEn < 120000) { pintar(); return; }
     const est = el('almacenEstado'); if (est) est.textContent = 'Cargando…';
     try {
-      const [sa, sc] = await Promise.all([realDb.ref(ruta()).once('value'), realDb.ref('compra/' + INST() + '/compra').once('value').catch(() => null)]);
+      const [sa, sc, sf] = await Promise.all([realDb.ref(ruta()).once('value'), realDb.ref('compra/' + INST() + '/compra').once('value').catch(() => null), realDb.ref(rutaFam()).once('value').catch(() => null)]);
       const v = sa.val() || {};
       compras = (sc && sc.val()) || {};
-      items = Object.keys(v).map(id => { const a = Object.assign({ id }, v[id]); if (a.categoria === 'consumible' || !CATS[a.categoria]) a.categoria = a.categoria === 'recambio' ? 'recambio' : 'taller'; return a; });
+      aplicarFamilias(sf && sf.val());
+      items = Object.keys(v).map(id => { const a = Object.assign({ id }, v[id]); if (!CATS[a.categoria]) a.categoria = famDeTexto(a.categoria === 'consumible' ? 'taller' : 'otro'); return a; });
       cargadoEn = Date.now();
     } catch (e) {
       if (est) est.textContent = 'No se pudo cargar el almacén: ' + e.message;
@@ -9157,7 +9243,7 @@ function _cqMontar() {
     const cantidad = Number(g('cantidad') || 0), minimo = Number(g('minimo') || 0);
     if (!(cantidad >= 0) || !(minimo >= 0)) { alert('La cantidad y el mínimo deben ser números iguales o mayores que 0'); return null; }
     return {
-      nombre: nombre.slice(0, 80), categoria: CATS[g('categoria')] ? g('categoria') : 'recambio',
+      nombre: nombre.slice(0, 80), categoria: CATS[g('categoria')] ? g('categoria') : famDeTexto(''),
       cantidad, minimo, pedido: Math.max(0, Number(g('pedido') || 0)) || 0, unidad: (g('unidad') || 'ud').slice(0, 12), ubicacion: normUbic(g('ubicacion')).slice(0, 30), notas: g('notas').slice(0, 200)
     };
   }
@@ -9363,7 +9449,7 @@ function _cqMontar() {
       const nombre = (c[0] || '').trim(); if (!nombre) return;
       const cantidad = Number(String(c[2] || '0').replace(',', '.')), minimo = Number(String(c[3] || '0').replace(',', '.'));
       nuevos.push({
-        nombre: nombre.slice(0, 80), categoria: /^lab/i.test((c[1] || '').trim()) ? 'laboratorio' : /^pint/i.test((c[1] || '').trim()) ? 'pintura' : /^elec/i.test((c[1] || '').trim()) ? 'electricidad' : /^limp/i.test((c[1] || '').trim()) ? 'limpieza' : /^(tall|cons)/i.test((c[1] || '').trim()) ? 'taller' : /^otro/i.test((c[1] || '').trim()) ? 'otro' : 'recambio',
+        nombre: nombre.slice(0, 80), categoria: famDeTexto(c[1]),
         pedido: Math.max(0, Number(String(c[7] || '0').replace(',', '.')) || 0),
         cantidad: cantidad >= 0 ? cantidad : 0, minimo: minimo >= 0 ? minimo : 0, unidad: ((c[4] || '').trim() || 'ud').slice(0, 12),
         ubicacion: normUbic(c[5]).slice(0, 30), notas: (c[6] || '').trim().slice(0, 200), actualizado: ahora(), por: quien()
@@ -9415,6 +9501,7 @@ function _cqMontar() {
       if (g) { if (g.dataset.s !== undefined) subActual = g.dataset.s; else { grupoActual = g.dataset.g; subActual = null; } filtro.limite = PAGINA; pintarLista(); return; }
       const b = e.target.closest('[data-accion]'); if (!b) return;
       if (b.dataset.accion === 'volver') { if (subActual) subActual = null; else grupoActual = null; abierto = null; pintarLista(); return; }
+      if (b.dataset.accion === 'gestion-fam') { gestionarFamilias(); return; }
       if (b.dataset.accion === 'volver-fam') { filtro.fam = ''; const s = el('almacenFamilia'); if (s) s.value = ''; filtro.limite = PAGINA; abierto = null; pintar(); return; }
       if (b.dataset.accion === 'pedir-todo') { pedirTodo(); return; }
       if (b.dataset.accion === 'anadir-aqui') { anadirAqui(); return; }
