@@ -2506,6 +2506,23 @@ window.documentacionImportar = async function () {
   });
 };
 
+// Recepción de una compra en el almacén. Suma las unidades y marca la compra como recibida en UNA sola transacción:
+// si otra persona o dispositivo ya la registró, se cancela y no se suma dos veces.
+async function _recibirEnAlmacen(almacenId, compraId, q) {
+  let ya = false;
+  const res = await realDb.ref(`instalaciones/${INST()}/almacen/${almacenId}`).transaction(it => {
+    if (it === null) return it;                                    // aún sin datos locales: Firebase repite con el valor real
+    if (it.ultimaRecepcion === compraId) { ya = true; return; }    // ya recibida: se cancela la transacción
+    ya = false;
+    it.cantidad = (Number(it.cantidad) || 0) + q; it.ultimaRecepcion = compraId;
+    it.actualizado = new Date().toISOString(); it.por = localStorage.getItem('usuarioNombre') || '';
+    return it;
+  });
+  const valor = res.snapshot && res.snapshot.val();
+  if (!ya && (!res.committed || !valor)) throw new Error(valor === null ? 'El artículo ya no existe en el almacén.' : 'No se pudo registrar la recepción.');
+  return { ya, valor };
+}
+
 // Función de navegación global (llamada desde onclick en HTML generado)
 window._equiposNavIr = function(paso, familia, zona) {
   _equiposNav.paso    = paso;
@@ -7667,7 +7684,7 @@ function _cqMontar() {
       const b = (act, ic, t) => `<button type="button" class="cp-btn" data-act="${act}" data-id="${i.id}" title="${t}">${ic}</button>`;
       if (adm) {
         if (i.e === 'solicitada') return b('aceptar', '✅', 'Aceptar') + b('aceptar-edit', '✏️', 'Aceptar con cambios') + b('rechazar', '❌', 'No aceptar') + b('borrar', '🗑', 'Eliminar');
-        if (i.e === 'aceptada') return b('comprado', '☐', 'Marcar como comprado') + b('editar', '✏️', 'Editar producto o cantidad') + b('borrar', '🗑', 'Eliminar');
+        if (i.e === 'aceptada') return b('comprado', '☐', 'Marcar como comprado') + (i.almacenId ? b('recibido', '📦', 'Comprado y recibido: sumar al stock') : '') + b('editar', '✏️', 'Editar producto o cantidad') + b('borrar', '🗑', 'Eliminar');
         if (i.e === 'comprada') return b('reponer', '↩', 'Volver a la lista') + b('borrar', '🗑', 'Eliminar');
         return b('aceptar', '✅', 'Aceptar de todos modos') + b('borrar', '🗑', 'Eliminar');
       }
@@ -7777,6 +7794,15 @@ function _cqMontar() {
         avisar(i, `🛒 Tu petición ${desc(i.nombre, i.cantidad)} no ha sido aceptada${motivo.trim() ? ': ' + motivo.trim() : '.'}`);
       } else if (act === 'comprado') {
         await realDb.ref(ref).update({ estado: 'comprada', compradoPor: nombre(), compradoEn: now });
+      } else if (act === 'recibido') {
+        if (!i || !i.almacenId) return;
+        if (!admin()) return msg('Solo el administrador puede marcar lo comprado.', false);
+        const sug = (String(i.cantidad || '').match(/\d+(?:[.,]\d+)?/) || ['1'])[0].replace(',', '.');
+        const r = prompt('Unidades recibidas de «' + i.nombre + '» (se sumarán al stock del almacén):', sug); if (r === null) return;
+        const q = Number(String(r).replace(',', '.')); if (!(q > 0)) return msg('Escribe una cantidad mayor que 0.', false);
+        const res = await _recibirEnAlmacen(i.almacenId, id, q);
+        await realDb.ref(ref).update({ estado: 'comprada', compradoPor: nombre(), compradoEn: now });
+        msg(res.ya ? 'Esa compra ya constaba como recibida en el almacén; queda marcada como comprada.' : '✔ Comprado y recibido: +' + q + ' al stock de «' + i.nombre + '».', true);
       } else if (act === 'reponer') {
         await realDb.ref(ref).update({ estado: 'aceptada', compradoPor: null, compradoEn: null });
       } else if (act === 'borrar') {
@@ -8453,7 +8479,7 @@ function _cqMontar() {
   const maestroDe = (eq, lista) => (eq && eq.recambiosDe) ? (lista || eqs()).find(e => e && e !== eq && e.equipo === eq.recambiosDe && !e.recambiosDe) || null : null;
   const dependientes = (eq, lista) => (lista || eqs()).filter(e => e && e !== eq && e.recambiosDe === eq.equipo);
   const num = v => (v === '' || v === null || v === undefined) ? NaN : Number(v);
-  const bajo = r => { const c = num(r.cantidad); return !isNaN(c) && c <= (Number(r.minimo) || 0); };
+  const bajo = r => { const c = num(r.cantidad); return !isNaN(c) && Number(r.minimo) > 0 && c <= Number(r.minimo); };
 
   /* Los equipos que comparten recambios apuntan a la MISMA lista en memoria: al gastar o reponer en uno, cambia para todos */
   function enlazar(lista) {
@@ -8933,11 +8959,14 @@ function _cqMontar() {
     return mejor;
   }
   const abierta = a => { const c = compraDe(a); return !!c && (c.e === 'solicitada' || c.e === 'aceptada'); };
+  // Comprada y aún sin recibir en el almacén
+  const pendienteRecibir = a => { const c = compraDe(a); return !!c && c.e === 'comprada' && a.ultimaRecepcion !== c.id; };
 
   function filtrados() {
     const palabras = norm(filtro.texto).trim().split(/\s+/).filter(Boolean);
     return baseItems().filter(a => {
       if (filtro.cat === 'bajo') { if (!bajoMinimo(a)) return false; }
+      if (filtro.cat === 'recibir' && !pendienteRecibir(a)) return false;
       
       if (!palabras.length) return true;
       const pajar = norm([a.nombre, a.ubicacion, a.notas, CATS[a.categoria]].join(' '));
@@ -8994,7 +9023,8 @@ function _cqMontar() {
   function pintarCabecera() {
     const b = baseItems(), n = b.length, bajo = b.filter(bajoMinimo).length;
     const nGrupos = new Set(b.map(grupoDe)).size, nFam = Object.keys(CATS).length;
-    const chips = [['fam', 'Familias', nFam], ['todo', 'Todo', n], ['bajo', 'Por reponer', bajo], ['equipos', 'Recambios de equipos', window._almEqN == null ? '' : window._almEqN], ['ubic', 'Ubicaciones', nGrupos]];
+    const nRec = items.filter(pendienteRecibir).length;
+    const chips = [['fam', 'Familias', nFam], ['todo', 'Todo', n], ['bajo', 'Por reponer', bajo], ...(nRec || filtro.cat === 'recibir' ? [['recibir', 'Por recibir', nRec]] : []), ['equipos', 'Recambios de equipos', window._almEqN == null ? '' : window._almEqN], ['ubic', 'Ubicaciones', nGrupos]];
     const cont = el('almacenChips');
     if (cont) cont.innerHTML = chips.map(c => '<button type="button" class="alm-chip' + (filtro.cat === c[0] ? ' alm-chip-on' : '') + ((c[0] === 'bajo' && c[2]) || (c[0] === 'equipos' && typeof window._almEqBajoN === 'function' && window._almEqBajoN() > 0) ? ' alm-chip-alerta' : '') + '" data-cat="' + c[0] + '">' + c[1] + (c[2] === '' ? '' : ' (' + c[2] + ')') + '</button>').join('');
     const est = el('almacenEstado');
@@ -9003,6 +9033,8 @@ function _cqMontar() {
     if (bd) { bd.textContent = compacta ? '▤ Vista compacta' : '☰ Vista cómoda'; bd.setAttribute('aria-pressed', compacta ? 'true' : 'false'); bd.title = 'Cambiar entre vista compacta y cómoda'; }
     pintarFamilias();
     poblarSelectFamilias();
+    const av = el('almacenAvisoRecibir');
+    if (av) av.innerHTML = filtro.cat === 'fam' && !filtro.fam && nRec ? '<button type="button" class="alm-aviso" data-accion="ir-recibir">📦 ' + nRec + ' pedido(s) por recibir · Ver</button>' : '';
     const dl = el('almacen-ubicaciones');
     if (dl) dl.innerHTML = [...new Set(items.map(a => normUbic(a.ubicacion)).filter(Boolean))].sort().map(u => '<option value="' + _h(u) + '">').join('');
   }
@@ -9187,12 +9219,13 @@ function _cqMontar() {
       }
     }
     if (porFam && filtro.fam) cab = htmlNavFam(filtro.fam, l.length);
+    if (filtro.cat === 'recibir' && !buscando) cab = '<div class="alm-nav"><strong>📦 Pendiente de recibir</strong><span>' + l.length + ' artículo(s)</span></div>';
     if (filtro.cat === 'bajo' && !buscando) {
       const faltan = l.filter(a => !abierta(a)).length;
       cab = '<div class="alm-barra-rep"><span>' + l.length + ' por reponer' + (l.length - faltan ? ' · ' + (l.length - faltan) + ' ya pedidos' : '') + '</span>' +
         (faltan ? '<button type="button" class="button alm-pedir-todo" data-accion="pedir-todo">🛒 Pedir todo lo que falta (' + faltan + ')</button>' : '') + '</div>';
     }
-    if (!l.length && !tarjetas) { cont.innerHTML = cab + '<p class="alm-vacio">' + (filtro.cat === 'bajo' ? 'No hay nada por reponer ✅' : 'Sin resultados con esos filtros.') + '</p>'; return; }
+    if (!l.length && !tarjetas) { cont.innerHTML = cab + '<p class="alm-vacio">' + (filtro.cat === 'bajo' ? 'No hay nada por reponer ✅' : filtro.cat === 'recibir' ? 'No queda nada por recibir ✅' : 'Sin resultados con esos filtros.') + '</p>'; return; }
     const ver = l.slice(0, filtro.limite);
     cont.innerHTML = cab + tarjetas + titulo + (compacta ? '<div class="alm-bloque">' + htmlFilas(ver) + '</div>' : htmlFilas(ver)) +
       (ver.length < l.length ? '<button type="button" class="button alm-mas" data-accion="mas-resultados">Mostrar más (' + (l.length - ver.length) + ' restantes)</button>' : '');
@@ -9362,12 +9395,15 @@ function _cqMontar() {
     const q = Number(String(r).replace(',', '.'));
     if (!(q > 0)) { alert('Escribe una cantidad mayor que 0'); return; }
     try {
-      const res = await realDb.ref(ruta() + '/' + a.id + '/cantidad').transaction(x => (Number(x) || 0) + q);
-      if (res.committed) {
-        a.cantidad = res.snapshot.val(); a.ultimaRecepcion = c.id; a.actualizado = ahora(); a.por = quien();
-        realDb.ref(ruta() + '/' + a.id).update({ ultimaRecepcion: c.id, actualizado: a.actualizado, por: a.por }).catch(() => {});
+      const res = await _recibirEnAlmacen(a.id, c.id, q);
+      if (res.ya) {
+        a.ultimaRecepcion = c.id; msg('Esta compra ya se había registrado como recibida.', false); pintar();
+      } else {
+        Object.assign(a, { cantidad: res.valor.cantidad, ultimaRecepcion: c.id, actualizado: res.valor.actualizado, por: res.valor.por });
+        // la transacción ya guarda cantidad, recepción, fecha y autor
         refrescarFila(a);
         msg('+' + q + ' ' + (a.unidad || 'ud') + ' sumadas al stock de «' + a.nombre + '».', true);
+        pintar();
       }
     } catch (e) { msg('No se pudo registrar la recepción: ' + e.message, false); }
   }
@@ -9483,6 +9519,8 @@ function _cqMontar() {
     if (!lista || lista.dataset.listo) return;
     lista.dataset.listo = '1';
     el('almacenBuscador').addEventListener('input', e => { filtro.texto = e.target.value; filtro.limite = PAGINA; pintar(); });
+    const _ar = el('almacenAvisoRecibir');
+    if (_ar) _ar.addEventListener('click', e => { if (e.target.closest('[data-accion="ir-recibir"]')) { filtro.cat = 'recibir'; filtro.fam = ''; filtro.limite = PAGINA; pintar(); } });
     const _bd = el('almacenBtnDensidad');
     if (_bd) _bd.addEventListener('click', () => { compacta = !compacta; try { localStorage.setItem('almDensidad', compacta ? 'compacta' : 'comoda'); } catch (e) { /* sin almacenamiento: dura solo esta sesión */ } pintar(); });
     el('almacenFamilia').addEventListener('change', e => { filtro.fam = e.target.value; filtro.limite = PAGINA; pintar(); });
@@ -9669,7 +9707,7 @@ function _cqMontar() {
   const PAGINA = 30;
   let limite = PAGINA, buscaba = false;
   // Por reponer: si tiene mínimo, cuando llega a él; si no, cuando se agota
-  const bajo = r => Number(r.minimo) > 0 ? Number(r.cantidad) <= Number(r.minimo) : Number(r.cantidad) <= 0;
+  const bajo = r => Number(r.minimo) > 0 && Number(r.cantidad) <= Number(r.minimo);
   const buscador = () => el('almacenBuscador');
   // Recambios de equipos por reponer (con mínimo definido), sin depender de la búsqueda: lo usa el chip del Almacén
   window._almEqBajoN = () => filas().filter(x => Number(x.r.minimo) > 0 && bajo(x.r)).length;

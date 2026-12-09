@@ -1738,6 +1738,7 @@ details.plegable > .plegable-cuerpo { padding: 18px 18px 6px; }
 .alm-volver { min-height: 40px; padding: 8px 14px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg-card); color: var(--text-primary); font: inherit; cursor: pointer; }
 .alm-volver:hover { background: var(--bg-hover); }
 .alm-mas { margin: 12px auto 0; }
+.alm-aviso { display: block; width: 100%; margin: 0 0 12px; padding: 10px 14px; border: 1px solid var(--amber); border-radius: 10px; background: rgba(242,153,74,.10); color: var(--text-primary); font: inherit; text-align: left; cursor: pointer; }
 /* Documentación del equipo (manifiesto de Drive) */
 .doc-sec { margin: 10px 0; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-card); overflow: hidden; }
 .doc-toggle { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 48px; padding: 10px 14px; border: 0; background: transparent; color: var(--text-primary); font: inherit; font-weight: 600; text-align: left; cursor: pointer; }
