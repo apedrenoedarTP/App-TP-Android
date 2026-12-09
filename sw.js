@@ -1,4 +1,4 @@
-const CACHE_NAME = 'edar-mantenimiento-v17';
+const CACHE_NAME = 'edar-mantenimiento-v18';
 const APP_SHELL = [
   './',
   './index.html',
