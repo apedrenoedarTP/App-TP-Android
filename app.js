@@ -463,6 +463,35 @@ function blobToBase64(blob) {
 }
 
 // Construye un Excel de una sola hoja a partir de un array de objetos
+// Fecha local de hoy en AAAA-MM-DD (sin el desfase de la hora UTC)
+function _hoyISO() {
+  const d = new Date();
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+
+// Escribe en Firebase y espera hasta 'ms'. Devuelve 'ok' (confirmado) o 'pendiente' (sin respuesta: probablemente sin conexión;
+// Firebase lo enviará al recuperar la red si la app sigue abierta). Si Firebase rechaza la escritura, lanza el error.
+async function _escribirConAviso(ref, valor, ms) {
+  let hecho = false;
+  const p = ref.set(valor).then(() => { hecho = true; return 'ok'; });
+  p.catch(() => {});
+  const t = new Promise(res => setTimeout(() => res(hecho ? 'ok' : 'pendiente'), ms || 8000));
+  return Promise.race([p, t]);
+}
+
+// Interpreta AAAA-MM-DD o DD/MM/AAAA (también con - o .) y devuelve AAAA-MM-DD; null si no es una fecha real
+function _parseFechaEntrada(txt) {
+  const t = String(txt == null ? '' : txt).trim();
+  let a, m, d, r;
+  if ((r = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/))) { a = +r[1]; m = +r[2]; d = +r[3]; }
+  else if ((r = t.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})$/))) { d = +r[1]; m = +r[2]; a = +r[3]; }
+  else return null;
+  if (a < 2000 || a > 2100) return null;
+  const f = new Date(Date.UTC(a, m - 1, d));
+  if (f.getUTCFullYear() !== a || f.getUTCMonth() !== m - 1 || f.getUTCDate() !== d) return null;
+  return a + '-' + String(m).padStart(2, '0') + '-' + String(d).padStart(2, '0');
+}
+
 function _fechaES(v) {
   if (typeof v !== 'string') return v;
   const m = v.match(/^(\d{4})-(\d{2})-(\d{2})$/);
@@ -1062,55 +1091,99 @@ async function exportarModificativoGitHub() {
 
 async function exportarBackup() {
   try {
+    const inst = INST();
+    const leer = (ruta) => Promise.race([
+      realDb.ref(ruta).once('value').then(s => s.val()),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('tiempo agotado')), 8000))
+    ]);
+    // Datos que viven solo en Firebase: se guardan en el backup como copia de seguridad
+    const rutas = {
+      workOrders:         `instalaciones/${inst}/workOrders`,
+      workOrdersAverias:  `instalaciones/${inst}/workOrdersAverias`,
+      workOrdersTareas:   `instalaciones/${inst}/workOrdersTareas`,
+      almacen:            `instalaciones/${inst}/almacen`,
+      almacenFamilias:    `instalaciones/${inst}/almacenFamilias`,
+      documentos:         `instalaciones/${inst}/documentos`,
+      historialEquipos:   `instalaciones/${inst}/historialEquipos`,
+      historialTrabajos:  `instalaciones/${inst}/historialTrabajos`,
+      preventivosEquipos: `instalaciones/${inst}/preventivosEquipos`,
+      trabajosPeriodicos: `instalaciones/${inst}/trabajosPeriodicos`,
+      compra:             `compra/${inst}/compra`
+    };
+    const datos = {}; const noLeidos = [];
+    await Promise.all(Object.keys(rutas).map(async (k) => {
+      try { const v = await leer(rutas[k]); if (v !== null && v !== undefined) datos[k] = v; }
+      catch (e) { noLeidos.push(k); }
+    }));
     const backupData = {
+      version: 2,
+      instalacion: inst,
+      fecha: new Date().toISOString(),
       equipos: window.equiposDb.equiposGuardados || [],
-      mantenimientos: db.mantenimientosPeriodicos || []
+      mantenimientos: db.mantenimientosPeriodicos || [],
+      datos
     };
     const blob = new Blob([JSON.stringify(backupData, null, 2)], { type: 'application/json' });
-    _descargarLocal(blob, `EDAR_backup_${new Date().toISOString().split('T')[0]}.json`);
-    alert('Backup exportado con éxito');
+    _descargarLocal(blob, `EDAR_backup_${inst}_${_hoyISO()}.json`);
+    alert('Backup exportado con éxito' + (noLeidos.length ? '\n\nNo se pudieron leer (sin conexión o sin permiso): ' + noLeidos.join(', ') : ''));
   } catch (error) {
     console.error('Error al exportar backup:', error);
     alert('Error al exportar el backup: ' + error.message);
   }
 }
 
+// Restaura SOLO equipos y mantenimientos periódicos (el resto del archivo, bajo "datos", es copia de seguridad).
 async function importarBackup() {
   const fileInput = document.getElementById('backupFileInput');
   const file = fileInput.files[0];
   if (!file) { alert('Por favor seleccione un archivo'); return; }
-  try {
-    const reader = new FileReader();
-    reader.onload = async function(e) {
-      try {
-        const data = JSON.parse(e.target.result);
-        if (!data || (!data.equipos && !data.mantenimientos)) throw new Error('Formato de archivo inválido');
-        if (data.equipos && Array.isArray(data.equipos)) {
-          window.equiposDb.equiposGuardados = data.equipos;
-          await realDb.ref(`instalaciones/${INST()}/equiposDb`).set(window.equiposDb);
-          guardarEquiposDb();
-        }
-        if (data.mantenimientos && Array.isArray(data.mantenimientos)) {
-          db.mantenimientosPeriodicos = data.mantenimientos;
-          await realDb.ref(`instalaciones/${INST()}/mantenimientosPeriodicos`).set(data.mantenimientos);
-          localStorage.setItem(LS_KEY_APP, JSON.stringify(db));
-        }
-        alert('Backup importado con éxito');
-        actualizarListaMantenimientos();
-        actualizarListaEquipos();
-        updateStockIcon();
-        updateNotificationIcons();
-        fileInput.value = '';
-      } catch (error) {
-        console.error('Error parsing backup file:', error);
-        alert('Error al procesar el archivo de backup: ' + error.message);
+  const reader = new FileReader();
+  reader.onerror = () => alert('No se pudo leer el archivo.');
+  reader.onload = async function(e) {
+    const hecho = [];
+    try {
+      const data = JSON.parse(e.target.result);
+      const equipos = data && Array.isArray(data.equipos) ? data.equipos : null;
+      const mants   = data && Array.isArray(data.mantenimientos) ? data.mantenimientos : null;
+      if (!equipos && !mants) throw new Error('Formato de archivo inválido');
+      const objetos = (a) => a.every(x => x && typeof x === 'object');
+      if ((equipos && !objetos(equipos)) || (mants && !objetos(mants))) throw new Error('El archivo contiene datos con formato incorrecto');
+
+      const inst = INST();
+      if (data.instalacion && data.instalacion !== inst &&
+          !confirm(`Este backup es de la instalación «${data.instalacion}» y tienes activa «${inst}». ¿Seguro que quieres importarlo aquí?`)) return;
+
+      const lineas = [];
+      if (equipos) lineas.push(`• Equipos: ${equipos.length} (ahora hay ${(window.equiposDb.equiposGuardados || []).length})`);
+      if (mants)   lineas.push(`• Mantenimientos periódicos: ${mants.length} (ahora hay ${(db.mantenimientosPeriodicos || []).length})`);
+      if (!confirm(`Se SUSTITUIRÁ lo que hay en la instalación «${inst}» por el contenido del archivo:\n${lineas.join('\n')}\n\nNo se puede deshacer. ¿Continuar?`)) return;
+
+      // Primero Firebase (fuente de verdad); solo si acepta, se actualiza memoria y localStorage
+      if (equipos) {
+        await realDb.ref(`instalaciones/${inst}/stock`).set(equipos);
+        window.equiposDb.equiposGuardados = equipos;
+        guardarEquiposDb();
+        hecho.push('equipos');
       }
-    };
-    reader.readAsText(file);
-  } catch (error) {
-    console.error('Error al importar backup:', error);
-    alert('Error al importar el backup: ' + error.message);
-  }
+      if (mants) {
+        await realDb.ref(`instalaciones/${inst}/mantenimientosPeriodicos`).set(mants);
+        db.mantenimientosPeriodicos = mants;
+        localStorage.setItem(LS_KEY_APP, JSON.stringify(db));
+        hecho.push('mantenimientos');
+      }
+      alert('Backup importado con éxito');
+      actualizarListaMantenimientos();
+      actualizarListaEquipos();
+      updateStockIcon();
+      updateNotificationIcons();
+      fileInput.value = '';
+    } catch (error) {
+      console.error('Error al importar backup:', error);
+      alert('Error al importar el backup: ' + error.message +
+        (hecho.length ? '\n\nYa restaurado antes del error: ' + hecho.join(', ') : '\n\nNo se ha cambiado nada.'));
+    }
+  };
+  reader.readAsText(file);
 }
 
 
@@ -2904,32 +2977,73 @@ async function addSparePart(orderId) {
     return;
   }
 
-  recambioEnStock.cantidad -= quantity;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    alert('Sin conexión: el recambio no se puede descontar del stock ahora. Inténtalo cuando haya conexión.');
+    return;
+  }
+
+  // Posiciones de las fichas que comparten esta lista de recambios (el principal y los que dependen de él)
+  const _lista = window.equiposDb.equiposGuardados;
+  const _ir = (equipoEnStock.recambios || []).indexOf(recambioEnStock);
+  const _fichas = [];
+  _lista.forEach((e, i) => { if (e && e.recambios === equipoEnStock.recambios && _ir >= 0) _fichas.push(i); });
+  if (!_fichas.length) { alert('No se pudo localizar el recambio en el inventario'); return; }
+  const _refStock = realDb.ref(`instalaciones/${INST()}/stock`);
+  const _rutaCant = (i) => `${i}/recambios/${_ir}/cantidad`;
+
+  // 1) Descuento atómico en Firebase: si otro usuario consume a la vez, se restan los dos
+  let _res;
+  try {
+    _res = await _refStock.child(_rutaCant(_fichas[0])).transaction(cur => {
+      const c = (typeof cur === 'number') ? cur : recambioEnStock.cantidad;
+      return c >= quantity ? c - quantity : undefined;
+    });
+  } catch (err) {
+    console.error('Stock no actualizado:', err);
+    alert('No se pudo actualizar el stock: ' + err.message + '\nNo se ha añadido el recambio.');
+    return;
+  }
+  if (!_res.committed) {
+    const _actual = _res.snapshot.val();
+    if (typeof _actual === 'number') recambioEnStock.cantidad = _actual;
+    alert('No hay suficiente stock disponible. Stock actual: ' + (typeof _actual === 'number' ? _actual : recambioEnStock.cantidad));
+    return;
+  }
+  const _sincronizarFichas = (valor) => {
+    recambioEnStock.cantidad = valor;
+    const resto = {};
+    _fichas.slice(1).forEach(i => { resto[_rutaCant(i)] = valor; });
+    if (Object.keys(resto).length) _refStock.update(resto).catch(err => console.warn('Stock de fichas compartidas no sincronizado:', err));
+  };
+  _sincronizarFichas(_res.snapshot.val());
+
+  // 2) Registrar el recambio en el parte; si no se puede guardar, se devuelve el stock
   if (!order.spareParts) order.spareParts = [];
   order.spareParts.push({ nombre: sparePart, cantidad: quantity });
+  try {
+    await realDb.ref(woRef).set(woArr);
+  } catch (error) {
+    console.error('Error guardando el parte con el recambio:', error);
+    order.spareParts.pop();
+    try {
+      const _dev = await _refStock.child(_rutaCant(_fichas[0])).transaction(cur => (typeof cur === 'number' ? cur + quantity : cur));
+      if (_dev.committed && typeof _dev.snapshot.val() === 'number') _sincronizarFichas(_dev.snapshot.val());
+    } catch (e2) { console.error('No se pudo devolver el stock:', e2); }
+    alert('No se pudo guardar el recambio en el parte: ' + error.message + '\nSe ha devuelto el stock; revisa la cantidad.');
+    return;
+  }
 
   try {
-    // Escribe solo la cantidad de ese recambio, en el equipo que posee la lista (los equipos con recambios compartidos apuntan a la del principal)
-    const _lista = window.equiposDb.equiposGuardados;
-    const _ir = (equipoEnStock.recambios || []).indexOf(recambioEnStock);
-    // Todas las fichas que comparten esta lista de recambios (el principal y los que dependen de él)
-    const _cambios = {};
-    _lista.forEach((e, i) => { if (e && e.recambios === equipoEnStock.recambios && _ir >= 0) _cambios[`${i}/recambios/${_ir}/cantidad`] = recambioEnStock.cantidad; });
-    const _refStock = realDb.ref(`instalaciones/${INST()}/stock`);
-    const _pStock = Object.keys(_cambios).length ? _refStock.update(_cambios) : _refStock.set(_lista);
-    _pStock.catch(err => { console.error('Stock no guardado:', err); alert('No se pudo guardar el stock del recambio: ' + err.message); });
-    realDb.ref(woRef).set(woArr);
     localStorage.setItem(LS_KEY_EQUIPOS, JSON.stringify(window.equiposDb));
     localStorage.setItem(LS_KEY_APP, JSON.stringify(db));
-
     document.getElementById(`spare-parts-list-${orderId}`).innerHTML = renderUsedSpareParts(order.spareParts);
     sparePartSelect.value = '';
     quantityInput.value   = '';
     updateStockIcon();
     alert('Recambio añadido y stock actualizado con éxito');
   } catch (error) {
-    console.error('Error adding spare part and updating stock:', error);
-    alert('Error al añadir el recambio y actualizar el stock: ' + error.message);
+    console.error('Error actualizando la pantalla tras añadir el recambio:', error);
+    alert('El recambio se ha guardado, pero no se pudo refrescar la pantalla: ' + error.message);
   }
 }
 
@@ -2942,10 +3056,11 @@ async function completeWorkOrder(orderId, buttonElement) {
   if (!confirm(`¿Marcar como completado "${order.equipo || order.descripcion || 'este parte'}"?`)) return;
   const part = await _pedirParticipantes(order); if (!part) return;
 
-  const hoy = new Date().toISOString().split('T')[0];
-  const fechaInput = prompt('Fecha de ejecución real (AAAA-MM-DD):', hoy);
+  const hoy = _hoyISO();
+  const fechaInput = prompt('Fecha de ejecución real (AAAA-MM-DD o DD/MM/AAAA):', hoy);
   if (fechaInput === null) return;
-  const fechaEjecucion = fechaInput.trim() || hoy;
+  const fechaEjecucion = fechaInput.trim() ? _parseFechaEntrada(fechaInput) : hoy;
+  if (!fechaEjecucion) { alert('Fecha no válida. Usa AAAA-MM-DD o DD/MM/AAAA (por ejemplo 2026-12-11 o 11/12/2026). No se ha guardado nada.'); return; }
 
   // Stamp completion data on a copy — do not mutate the live object yet
   const completedOrder = { ...order, fechaEjecucion, estado: 'completado',
@@ -3624,16 +3739,20 @@ async function updateMaintenanceOperator(maintenanceId, newOperator) {
 }
 
 async function completeMaintenance(id, buttonElement) {
-  const m = db.mantenimientosPeriodicos.find(m => m.id === id);
+  let m = db.mantenimientosPeriodicos.find(m => m.id === id);
   if (!m) { console.error('Maintenance record not found:', id); return; }
 
   // Pedir fecha de ejecución real al operario (por defecto hoy)
-  const hoy = new Date().toISOString().split('T')[0];
-  const fechaInput = prompt('Fecha de ejecución real (AAAA-MM-DD):', hoy);
+  const hoy = _hoyISO();
+  const fechaInput = prompt('Fecha de ejecución real (AAAA-MM-DD o DD/MM/AAAA):', hoy);
   if (fechaInput === null) return; // cancelado
+  const fechaEjecucion = fechaInput.trim() ? _parseFechaEntrada(fechaInput) : hoy;
+  if (!fechaEjecucion) { alert('Fecha no válida. Usa AAAA-MM-DD o DD/MM/AAAA (por ejemplo 2026-12-11 o 11/12/2026). No se ha guardado nada.'); return; }
   const part = await _pedirParticipantes(m); if (!part) return;
 
-  const fechaEjecucion  = fechaInput.trim() || hoy;
+  // Mientras se elegían los participantes pudieron llegar cambios de Firebase: se vuelve a localizar el registro vivo
+  m = db.mantenimientosPeriodicos.find(x => x && x.id === id);
+  if (!m) { alert('Este mantenimiento ya no existe (otro usuario lo ha modificado). Recarga la pantalla y vuelve a intentarlo.'); return; }
   const fechaProgramada = calcularProximaFecha(m).toISOString().split('T')[0];
   const diasDesviacion  = Math.round(
     (new Date(fechaEjecucion) - new Date(fechaProgramada)) / (1000 * 60 * 60 * 24)
@@ -4459,7 +4578,7 @@ async function _guardarHistorialEquipo(nombreEquipo, entrada) {
   let operario = (entrada && entrada.operario) || '';
   if (!operario) { try { operario = _sesionAutor().nombre || ''; } catch (e) {} }
   const limpia = {
-    fecha:       (entrada && entrada.fecha) || new Date().toISOString().split('T')[0],
+    fecha:       (entrada && entrada.fecha) || _hoyISO(),
     descripcion: (entrada && entrada.descripcion) || '',
     tipo:        (entrada && entrada.tipo) || '',
     operario:    operario
@@ -5769,6 +5888,8 @@ async function finalizarParte(id) {
              || (db.workOrdersAverias || []).find(p => p.id === id)
              || (db.workOrdersTareas  || []).find(p => p.id === id);
   if (!parte) return;
+  const _prev = { estado: parte.estado, fechaFin: parte.fechaFin, cerradoPorUid: parte.cerradoPorUid,
+                  cerradoPorNombre: parte.cerradoPorNombre, cerradoPorEmail: parte.cerradoPorEmail };
   parte.estado          = 'finalizado';
   parte.fechaFin        = new Date().toISOString();
   parte.cerradoPorUid    = _sesionAutor().uid;
@@ -5778,12 +5899,19 @@ async function finalizarParte(id) {
   const arr = ref.includes('Averias') ? db.workOrdersAverias
             : ref.includes('Tareas')  ? db.workOrdersTareas
             :                           db.workOrders;
-  await realDb.ref(ref).set(arr).catch(e => console.warn('finalizarParte error:', e));
+  try {
+    await realDb.ref(ref).set(arr);
+  } catch (e) {
+    console.error('finalizarParte error:', e);
+    Object.keys(_prev).forEach(k => { if (_prev[k] === undefined) delete parte[k]; else parte[k] = _prev[k]; });
+    alert('No se pudo finalizar el parte (Firebase no lo ha guardado): ' + e.message + '\nNo se ha exportado nada. Inténtalo de nuevo.');
+    return;
+  }
   localStorage.setItem(LS_KEY_APP, JSON.stringify(db));
   if (parte.equipo) {
     try {
       await _guardarHistorialEquipo(parte.equipo, {
-        fecha:       parte.fechaFin ? parte.fechaFin.split('T')[0] : new Date().toISOString().split('T')[0],
+        fecha:       _hoyISO(),
         descripcion: parte.descripcion || '',
         tipo:        parte.tipo || 'parte'
       });
@@ -5804,7 +5932,7 @@ async function finalizarParte(id) {
   }
 }
 
-function guardarCorrectivo() {
+async function guardarCorrectivo() {
   const equipo      = document.getElementById('correctivoEquipo').value;
   const fecha       = document.getElementById('fechaCorrectivo').value;
   const averia      = document.getElementById('averiaCorrectivo').value;
@@ -5822,14 +5950,22 @@ function guardarCorrectivo() {
   };
   if (!db.workOrdersAverias) db.workOrdersAverias = [];
   db.workOrdersAverias.push(parte);
-  realDb.ref(`instalaciones/${INST()}/workOrdersAverias`).set(db.workOrdersAverias).catch(e => console.warn(e));
+  let _est;
+  try {
+    _est = await _escribirConAviso(realDb.ref(`instalaciones/${INST()}/workOrdersAverias`), db.workOrdersAverias);
+  } catch (e) {
+    console.error('Parte no guardado:', e);
+    db.workOrdersAverias = db.workOrdersAverias.filter(p => p !== parte);
+    alert('No se pudo guardar en Firebase: ' + e.message + '\nNo se ha guardado nada; los datos siguen en el formulario. Inténtalo de nuevo.');
+    return;
+  }
   localStorage.setItem(LS_KEY_APP, JSON.stringify(db));
   ['correctivoEquipo','fechaCorrectivo','averiaCorrectivo','causaCorrectivo','fechaFinCorrectivo','descripcionCorrectivo','prioridadCorrectivo'].forEach(id=>{const el=document.getElementById(id);if(el)el.value='';})
   updateNotificationIcons();
-  alert('Correctivo guardado en curso');
+  alert(_est === 'ok' ? 'Correctivo guardado en curso' : 'Correctivo guardado en este dispositivo, pero aún no se ha enviado a Firebase (sin conexión). No cierres la app hasta recuperar la conexión.');
 }
 
-function guardarModificativo() {
+async function guardarModificativo() {
   const equipo      = document.getElementById('equipoModificativo').value;
   const fecha       = document.getElementById('fechaModificativo').value;
   const averia      = document.getElementById('averiaModificativo').value;
@@ -5847,11 +5983,19 @@ function guardarModificativo() {
   };
   if (!db.workOrdersAverias) db.workOrdersAverias = [];
   db.workOrdersAverias.push(parte);
-  realDb.ref(`instalaciones/${INST()}/workOrdersAverias`).set(db.workOrdersAverias).catch(e => console.warn(e));
+  let _est;
+  try {
+    _est = await _escribirConAviso(realDb.ref(`instalaciones/${INST()}/workOrdersAverias`), db.workOrdersAverias);
+  } catch (e) {
+    console.error('Parte no guardado:', e);
+    db.workOrdersAverias = db.workOrdersAverias.filter(p => p !== parte);
+    alert('No se pudo guardar en Firebase: ' + e.message + '\nNo se ha guardado nada; los datos siguen en el formulario. Inténtalo de nuevo.');
+    return;
+  }
   localStorage.setItem(LS_KEY_APP, JSON.stringify(db));
   ['equipoModificativo','fechaModificativo','averiaModificativo','causaModificativo','fechaFinModificativo','descripcionModificativo','prioridadModificativo'].forEach(id=>{const el=document.getElementById(id);if(el)el.value='';})
   updateNotificationIcons();
-  alert('Modificativo guardado en curso');
+  alert(_est === 'ok' ? 'Modificativo guardado en curso' : 'Modificativo guardado en este dispositivo, pero aún no se ha enviado a Firebase (sin conexión). No cierres la app hasta recuperar la conexión.');
 }
 
 /* =============================================================================
@@ -5919,7 +6063,7 @@ async function importarMantenimientosCSV(file) {
         tipo:                 row.tipo || 'preventivo',
         operario:             row.operario || '',
         fechaUltimaEjecucion: row.fechaultimaejecucion || '',
-        fecha:                row.fecha || new Date().toISOString().split('T')[0]
+        fecha:                row.fecha || _hoyISO()
       });
     }
     if (!nuevos.length) { alert('No se encontraron filas válidas'); return; }
@@ -6311,7 +6455,7 @@ function renderCentroOperativo() {
           + '<p style="font-size:0.85rem;font-weight:600;margin:0 0 4px">' + (venc ? '⚠ ' : '') + etiqueta + (t._tipo === 'periodico' ? '' : prioridadBadgeHtml(t.prioridad)) + '</p>'
           + htmlJunto
           + '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">'
-          + '<input type="date" id="conf-fecha-' + t.id + '" style="font-size:0.8rem;flex:1" value="' + new Date().toISOString().split('T')[0] + '">'
+          + '<input type="date" id="conf-fecha-' + t.id + '" style="font-size:0.8rem;flex:1" value="' + _hoyISO() + '">'
           + '<input type="text" id="conf-obs-' + t.id + '" style="font-size:0.8rem;flex:2" placeholder="Observaciones...">'
           + '<button class="button button--sm" onclick="confirmarTareaRealizada(\'' + t.id + '\',\'' + t._tipo + '\')">✅ Confirmar</button>'
           + '</div></div>';
@@ -6570,7 +6714,7 @@ function exportarPlanificacionXLSX() {
   const url  = URL.createObjectURL(blob);
   const a    = document.createElement('a');
   a.href     = url;
-  a.download = `planificacion_${new Date().toISOString().split('T')[0]}.xlsx`;
+  a.download = `planificacion_${_hoyISO()}.xlsx`;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
@@ -9509,7 +9653,7 @@ function _cqMontar() {
     const lineas = [cab.join(';')].concat(items.slice().sort(cmpNombre).map(a => [a.nombre, a.categoria, a.cantidad, a.minimo, a.unidad, a.ubicacion, a.notas, a.pedido || ''].map(seguro).join(';')));
     const blob = new Blob(['\uFEFF' + lineas.join('\r\n')], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob), a = document.createElement('a');
-    a.href = url; a.download = 'almacen_' + INST() + '_' + new Date().toISOString().slice(0, 10) + '.csv';
+    a.href = url; a.download = 'almacen_' + INST() + '_' + _hoyISO() + '.csv';
     document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
@@ -10023,7 +10167,7 @@ function _cqMontar() {
       Equipo: x.nombre, Estado: TEXTO[x.s], Familia: x.e.familia || '', Zona: x.e.zona || '', Modelo: x.e.modelo || '',
       'Mantenimientos': x.m, 'Correctivos 12m': x.c, 'Vencidos': x.v, 'Duplicados': x.d
     }));
-    _descargarLocal(crearExcelBlob(filas, 'Auditoría Activos'), `auditoria_activos_${new Date().toISOString().split('T')[0]}.xlsx`);
+    _descargarLocal(crearExcelBlob(filas, 'Auditoría Activos'), `auditoria_activos_${_hoyISO()}.xlsx`);
   }
 
   window.renderAuditoriaActivos = render;

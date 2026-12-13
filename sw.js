@@ -1,4 +1,4 @@
-const CACHE_NAME = 'edar-mantenimiento-v18';
+const CACHE_NAME = 'edar-mantenimiento-v12';
 const APP_SHELL = [
   './',
   './index.html',
@@ -11,7 +11,7 @@ const APP_SHELL = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then(cache => cache.addAll(APP_SHELL))
+    caches.open(CACHE_NAME).then(cache => cache.addAll(APP_SHELL.map(u => new Request(u, { cache: 'reload' }))))
   );
   self.skipWaiting();
 });
@@ -25,23 +25,27 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
-// Solo intervenimos en peticiones a nuestro propio origen (el "cascarón" de la
-// app: html/css/js/manifest/iconos). Todo lo demás (Firebase, CDNs externos)
-// va siempre directo a la red, sin pasar por caché.
+// Primero la red (siempre la versión más reciente) y, si no hay conexión o tarda
+// más de 4 segundos, la copia guardada. Solo archivos de nuestro propio origen;
+// Firebase y los CDN externos van siempre directos a la red.
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
   if (event.request.method !== 'GET') return;
 
+  const red = fetch(event.request.url, { cache: 'no-cache' });
+  red.then(resp => {
+    if (resp && resp.ok) {
+      const copia = resp.clone();
+      caches.open(CACHE_NAME).then(c => c.put(event.request, copia)).catch(() => {});
+    }
+  }).catch(() => {});
+
+  const limite = new Promise((_, rechazar) => setTimeout(rechazar, 4000));
   event.respondWith(
-    caches.match(event.request).then(cached => {
-      const fetchPromise = fetch(event.request)
-        .then(networkResponse => {
-          caches.open(CACHE_NAME).then(cache => cache.put(event.request, networkResponse.clone()));
-          return networkResponse;
-        })
-        .catch(() => cached);
-      return cached || fetchPromise;
-    })
+    Promise.race([red.then(r => r.clone()), limite])
+      .catch(() => caches.match(event.request)
+        .then(r => r || (event.request.mode === 'navigate' ? caches.match('./index.html') : null))
+        .then(r => r || red.then(x => x.clone())))
   );
 });
