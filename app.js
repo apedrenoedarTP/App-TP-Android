@@ -2212,6 +2212,7 @@ function _renderEquiposNav(listaDiv) {
           <span class="eq-chevron">›</span>
         </div>
         <div class="eq-detail">
+          ${equipo.notas ? `<p class="eq-notas" style="white-space:pre-wrap"><strong>Notas:</strong> ${_h(equipo.notas)}</p>` : ''}
           <p><strong>Recambios:</strong></p>
           <div class="spare-parts-list">${generarListaRecambios(recambiosBase)}</div>
           <div class="eq-mantenimientos-periodicos" id="mant-ficha-${idx}">
@@ -2230,6 +2231,7 @@ function _renderEquiposNav(listaDiv) {
             <div class="form-group"><label>Zona</label><input type="text" id="zona-${idx}" value="${_h(equipo.zona) || ''}"></div>
             <div class="form-group"><label>Equipo</label><input type="text" id="equipo-${idx}" value="${_h(equipo.equipo) || ''}"></div>
             <div class="form-group"><label>Modelo</label><input type="text" id="modelo-${idx}" value="${_h(equipo.modelo) || ''}"></div>
+            <div class="form-group"><label>Notas</label><textarea id="notas-${idx}" rows="3" maxlength="2000" placeholder="Observaciones, particularidades del equipo…" style="width:100%">${_h(equipo.notas || '')}</textarea></div>
             <div class="form-group">
               <label>Recambios Actuales:</label>
               <div id="recambios-list-${idx}">${generarFormularioRecambios(recambiosBase, idx)}</div>
@@ -4239,6 +4241,37 @@ function exportarBibliotecaEquipos() {
   }
 }
 
+// Inventario de equipos: UNA fila por equipo, en Excel (la biblioteca CSV lleva una fila por recambio y sirve para importar en otras instalaciones)
+function exportarInventarioEquipos() {
+  try {
+    const lista = (window.equiposDb.equiposGuardados || []).filter(e => e && e.equipo);
+    if (!lista.length) { alert('No hay equipos en el inventario'); return; }
+    const txt = (v) => String(v == null ? '' : v);
+    const filas = lista.slice().sort((x, y) =>
+      txt(x.familia).localeCompare(txt(y.familia)) || txt(x.zona).localeCompare(txt(y.zona)) || txt(x.equipo).localeCompare(txt(y.equipo))
+    ).map(e => {
+      const recs = Array.isArray(e.recambios) ? e.recambios : [];
+      return {
+        'Familia': txt(e.familia),
+        'Zona': txt(e.zona),
+        'Equipo': txt(e.equipo),
+        'Modelo': txt(e.modelo),
+        'Notas': txt(e.notas),
+        'Nº recambios': e.recambiosDe ? '' : recs.length,
+        'Recambios (stock)': e.recambiosDe
+          ? 'Comparte los recambios de: ' + txt(e.recambiosDe)
+          : recs.map(r => txt(r && r.nombre) + (r && r.cantidad != null ? ' (' + r.cantidad + ')' : '')).join('; ')
+      };
+    });
+    _descargarLocal(crearExcelBlob(filas, 'Inventario'), `inventario_equipos_${INST()}_${_hoyISO()}.xlsx`);
+    alert('Inventario exportado: ' + filas.length + ' equipos');
+  } catch (e) {
+    console.error('exportarInventarioEquipos error:', e);
+    alert('Error al exportar el inventario: ' + e.message);
+  }
+}
+window.exportarInventarioEquipos = exportarInventarioEquipos;
+
 // ── CSV parser + importador ───────────────────────────────────────────────────
 
 function parseCSV(text) {
@@ -4412,7 +4445,7 @@ function restaurarBackupEquiposLocal() {
 }
 
 // Las ejecuciones de los mantenimientos periódicos se leen de m.historial (completo y sin tope) y ya no se copian a
-// historialEquipos, para que no desplacen a los correctivos del límite de 50. Si hiciera falta volver al comportamiento
+// historialEquipos, para no duplicarlas (ya aparecen en la ficha y en la exportación). Si hiciera falta volver al comportamiento
 // anterior (copiarlas también), basta con poner esto en true.
 const HISTORIAL_PERIODICOS_EN_EQUIPO = false;
 
@@ -4439,7 +4472,7 @@ function _nombresDeEquipo(nombre) {
 }
 
 // Historial completo de un equipo para exportar: ejecuciones de sus mantenimientos periódicos (m.historial, sin tope)
-// más historialEquipos (≤50) sin duplicados. Devuelve [{ fecha, descripcion, tipo, operario, detalle }]
+// más historialEquipos (sin tope) sin duplicados. Devuelve [{ fecha, descripcion, tipo, operario, detalle }]
 function _historialExportable(nombre) {
   const nombres = _nombresDeEquipo(nombre), ks = nombres.map(n => _histNorm(n)), out = [], visto = {};
   const clave = (f, d) => (f || '') + '|' + _histNorm(d);
@@ -4588,8 +4621,7 @@ async function _guardarHistorialEquipo(nombreEquipo, entrada) {
   try {
     const res = await realDb.ref(`instalaciones/${INST()}/historialEquipos/${clave}`).transaction(function(actual) {
       const lista = Array.isArray(actual) ? actual.slice() : Object.values(actual || {});
-      lista.unshift(limpia);                 // más reciente primero
-      if (lista.length > 50) lista.length = 50;
+      lista.unshift(limpia);                 // más reciente primero; sin tope: no se descarta ninguna actuación
       return lista;
     });
     const v = res && res.snapshot ? res.snapshot.val() : null;
@@ -8702,6 +8734,7 @@ function _cqMontar() {
   window.guardarEdicionEquipo = async function (index) {
     const val = id => { const e = document.getElementById(id); return e ? e.value : ''; };
     const familia = val(`familia-${index}`), zona = val(`zona-${index}`), equipo = val(`equipo-${index}`), modelo = val(`modelo-${index}`);
+    const notas = val(`notas-${index}`).trim().slice(0, 2000);
     if (!familia || !zona || !equipo || !modelo) { alert('Por favor complete todos los campos correctamente'); return; }
     const lista = [...eqs()], actual = lista[index]; if (!actual) { alert('No se encontró el equipo.'); return; }
     if (_histNorm(equipo) !== _histNorm(actual.equipo)) {      // cambio de nombre: sin duplicados y con aviso de lo que se actualiza
@@ -8734,7 +8767,7 @@ function _cqMontar() {
     } else recambios = JSON.parse(JSON.stringify(actual.recambios || []));
     try {
       if (equipo !== actual.equipo) dependientes(actual, lista).forEach(e => { e.recambiosDe = equipo; });  // si se renombra el principal, los demás lo siguen
-      const nuevo = { familia, zona, equipo, modelo, recambios }; if (destino) nuevo.recambiosDe = destino;
+      const nuevo = { familia, zona, equipo, modelo, recambios }; if (destino) nuevo.recambiosDe = destino; if (notas) nuevo.notas = notas;
       { const _ant = (Array.isArray(actual.nombresAnteriores) ? actual.nombresAnteriores : []).slice(); if (_histNorm(equipo) !== _histNorm(actual.equipo)) _ant.push(actual.equipo); const _fin = _ant.filter(n => _histNorm(n) !== _histNorm(equipo)).slice(-10); if (_fin.length) nuevo.nombresAnteriores = _fin; }
       lista[index] = nuevo;
       window.equiposDb.equiposGuardados = lista; enlazar(lista);

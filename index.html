@@ -703,6 +703,7 @@
           <button class="button" onclick="(function(){const f=document.getElementById('equiposCSVFileInput').files[0];if(!f){alert('Seleccione un archivo CSV');return;}const r=new FileReader();r.onload=e=>importarCSVEquipos(e.target.result);r.readAsText(f,'UTF-8');})()">↑ Importar CSV</button>
         </div>
         <button class="button" onclick="exportarBibliotecaEquipos()">↓ Exportar biblioteca</button>
+        <button class="button" onclick="exportarInventarioEquipos()">↓ Inventario de equipos (Excel)</button>
         <button class="button back-button" onclick="restaurarBackupEquiposLocal()">↺ Restaurar backup local</button>
         <button class="button" onclick="documentacionImportar()">📁 Importar documentación (manifiesto)</button>
         <button class="button" onclick="documentacionHuecos()">📁 Equipos sin documentación</button>
